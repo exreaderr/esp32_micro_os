@@ -118,7 +118,7 @@ public:
     /// Блокировка без удаления (мёртвая ветка: blockUser/unblockUser) —
     /// потерянная карта гасится, имя/статистика остаются для разбора.
     bool setBlocked(const char* id, bool blocked);   // false — нет такой
-    void clear();                             // полная очистка (бэкап перед!)
+    bool clear();            // полная очистка; true только при успешном save()
 
     // --- СТОЙКОСТЬ -------------------------------------------------------------
     bool save();            // atomicWrite users.json
@@ -142,6 +142,7 @@ public:
     uint32_t loadErrors() const { return _loadErrors; }
     uint32_t saveCount() const { return _saveCount; }
     bool lastLoadFromBackup() const { return _loadedFromBackup; }
+    bool lastLoadFailed() const { return _lastLoadFailed; }
 
 private:
     CardStore() = default;
@@ -168,5 +169,6 @@ private:
     uint32_t _loadErrors = 0;
     uint32_t _saveCount = 0;
     bool     _loadedFromBackup = false;
+    bool     _lastLoadFailed = false;
     bool     _mirrorSkipped = false;   // зеркало не по силам (база крупная)
 };

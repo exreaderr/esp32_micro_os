@@ -34,7 +34,7 @@ inline int32_t webReadCard()    { return g_base + 0x06; } // карта пойм
 inline int32_t masterLearned()  { return g_base + 0x07; } // мастер-ключ создан на пустой базе
 inline int32_t cardAdded()      { return g_base + 0x08; } // payload: HEX, code: KeyType
 inline int32_t cardRemoved()    { return g_base + 0x09; } // payload: HEX (в т.ч. сгоревший одноразовый)
-inline int32_t dbIntegrityFail(){ return g_base + 0x0A; } // users.json повреждён (ПАЗ, code: 1=восстановлен из бэкапа)
+inline int32_t dbIntegrityFail(){ return g_base + 0x0A; } // users.json повреждён: 0=LOST, 1=BAK, 2=NVS
 inline int32_t forcedEntry()    { return g_base + 0x0B; } // дверь открыта без разблокировки (взлом)
 
 } // namespace sl_ev

@@ -21,6 +21,7 @@
 #include "WxTrend.h"
 #include "WgWxCode.h"   // 0.7.4: честный weather_code из сырых переменных
 #include "WgWxWeek.h"   // 0.9.0 (W6): недельный прогноз -> HA (сырые данные)
+#include "WgL2Telemetry.h"  // 0.9.11: возраст последнего успеха L2 -> HA
 #include <HTTPClient.h>              // авто-высота (одноразовая задача)
 #include <LittleFS.h>                // 0.9.1 (W7): запись восстановленных ярусов
 #include <WiFiClient.h>
@@ -725,6 +726,10 @@ void WeatherGateApp::onEvent(int32_t eventId, const ShEventData* data) {
         // 0.3.8: устройство объявляет себя само (конфиги retained — HA
         // получит их даже после рестарта любой из сторон)
         publishHaDiscovery();
+        // 0.9.11: свежий возраст L2 сразу на новой сессии. В том числе null
+        // после перезагрузки до первого успеха — старый retained не выдаём
+        // за успех текущей загрузки.
+        publishL2Telemetry();
         // Свежая retained-погода сразу на новой сессии, не дожидаясь
         // следующего пакета/периода
         if (_out.valid && cfgGetBool("wx.mqtt_en", true))
@@ -1138,6 +1143,12 @@ void WeatherGateApp::tick() {
         refreshStats24();
     }
 
+    // 0.9.11: возраст L2 должен расти и при повторных отказах fetch.
+    // Отдельный маленький retained-снимок раз в минуту; weather/weekly не
+    // перегружаем, ядерную telemetry не дублируем. Офлайн не копим в outbox:
+    // после reconnect onEvent публикует фактический свежий возраст.
+    if (now - _lastL2PubMs >= 60000UL) publishL2Telemetry();
+
     // Авто-высота: запуск одноразовой задачи (loop не блокируем)
     if (_altRequested && !_altDone && !s_altTaskRunning &&
         now >= _altNextRetryMs) {
@@ -1376,6 +1387,16 @@ size_t WeatherGateApp::weatherJsonFull(char* buf, size_t bufSize) const {
     return n > 0 ? (size_t)n : 0;
 }
 
+void WeatherGateApp::publishL2Telemetry() {
+    MqttTransport& mqtt = MqttTransport::getInstance();
+    if (!mqtt.isConnected()) return;   // не ставим устаревший возраст в outbox
+    uint32_t now = millis();
+    char js[32];
+    if (wgl2::telemetryJson(now, _omFetchedMs, js, sizeof(js)) == 0) return;
+    mqtt.publishStateSuffix("telemetry/l2", js, true);
+    _lastL2PubMs = now;
+}
+
 void WeatherGateApp::publishWeatherMqtt() {
     if (!_out.valid) return;
     char js[MQTT_BODY_LEN];
@@ -1406,8 +1427,9 @@ void WeatherGateApp::publishWeatherMqtt() {
 // ============================================================================
 // Образец — smart_lock. Конфиги retained + availability на ядерном LWT
 // (<prefix>/<id>/state): HA видит устройство offline при внезапной смерти
-// контроллера. Все погодные сущности читают ОДИН retained weather-JSON
-// (<prefix>/<id>/weather) через val_tpl — новых топиков не плодим.
+// контроллера. Основные погодные сущности читают ОДИН retained weather-JSON
+// (<prefix>/<id>/weather) через val_tpl. Исключение 0.9.11 — маленький
+// профильный telemetry/l2: его возраст обязан расти и при отказах fetch.
 // Публикуется на SH_EVENT_MQTT_CONNECTED (каждая сессия — ре-анонс).
 // ============================================================================
 void WeatherGateApp::publishHaDiscovery() {
@@ -1429,7 +1451,7 @@ void WeatherGateApp::publishHaDiscovery() {
         prefix, id, id, NetworkService::getInstance().hostname(),
         UpdateService::getInstance().firmwareVersion());
 
-    // Все weather-сенсоры смотрят в один топик
+    // Основные weather-сенсоры смотрят в один топик
     char wx[MQTT_TOPIC_LEN];
     snprintf(wx, sizeof(wx), "%s/%s/weather", prefix, id);
     char tel[MQTT_TOPIC_LEN];
@@ -1583,7 +1605,18 @@ void WeatherGateApp::publishHaDiscovery() {
         "value_json.days} | tojson }}\"%s}", id, wk, wk, dev);
     mqtt.publishRaw(topic, cfg, true);
 
-    log(LogLevel::Info, "HA discovery: 17 entities announced");
+    // 0.9.11: независимая наблюдаемость последнего успешного L2. null до
+    // первого успеха -> HA unknown; далее возраст растёт даже при сбоях fetch.
+    char l2[MQTT_TOPIC_LEN];
+    snprintf(l2, sizeof(l2), "%s/%s/telemetry/l2", prefix, id);
+    snprintf(topic, sizeof(topic), "homeassistant/sensor/%s_l2_age/config", id);
+    snprintf(cfg, sizeof(cfg),
+        "{\"name\":\"Возраст L2 Open-Meteo\",\"uniq_id\":\"%s_l2_age\","
+        "\"dev_cla\":\"duration\",\"unit_of_meas\":\"s\",\"stat_t\":\"%s\","
+        "\"val_tpl\":\"{{ value_json.age_s }}\"%s}", id, l2, dev);
+    mqtt.publishRaw(topic, cfg, true);
+
+    log(LogLevel::Info, "HA discovery: 18 entities announced");
 }
 
 // ============================================================================

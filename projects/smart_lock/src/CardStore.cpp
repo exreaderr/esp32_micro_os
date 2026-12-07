@@ -237,10 +237,12 @@ bool CardStore::setBlocked(const char* id, bool blocked) {
     return true;
 }
 
-void CardStore::clear() {
+bool CardStore::clear() {
     backupNow();            // последний шанс перед полной зачисткой
     _count = 0;
-    if (save()) nvsBackupNow();   // 5.5.13: и зачистка — тоже состояние БД
+    if (!save()) return false;  // API и голос не вправе объявить успех
+    nvsBackupNow();         // 5.5.13: и зачистка — тоже состояние БД
+    return true;
 }
 
 // ============================================================================
@@ -354,6 +356,7 @@ int CardStore::loadFromFile() {
 bool CardStore::load() {
     StorageService& st = StorageService::getInstance();
     _loadedFromBackup = false;
+    _lastLoadFailed = false;
 
     int n = loadFromFile();
     if (n == -2) {
@@ -379,6 +382,7 @@ bool CardStore::load() {
             postCardEvent(sl_ev::dbIntegrityFail(), "NVS", 2);
             return true;
         }
+        _lastLoadFailed = true;
         postCardEvent(sl_ev::dbIntegrityFail(), "LOST", 0);
         return false;
     }

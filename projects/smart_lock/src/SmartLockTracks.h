@@ -8,8 +8,10 @@
 // SD-карта:
 //   /01/001..004.mp3  — приветствия по времени суток;
 //   /02/001..099.mp3  — имена жильцов (track = voice_track из базы карт);
-//   /03/001..028.mp3  — служебные фразы (enum Action ниже);
-//   /04/099.mp3       — сирена ПАЗ (зацикленная, SndPriority::Alarm);
+//   /03/001..041.mp3  — служебные фразы (enum Action ниже; 031 резерв);
+//   /04/099.mp3       — настоящий звук сирены ПАЗ (зацикленный, Alarm);
+// Персональная последовательность 0.5.24: /01/приветствие → /02/имя →
+// /03/009 «доступ разрешён». Отдельные файлы /11../14 не используются.
 //   /ADVERT/001..003  — спец-фразы «прервать и продолжить» (системные/аварийные:
 //                       001 дверь открыта долго, 002 питание пропало,
 //                       003 тревога взлома). На клоне MP3-TF-16P аппаратный
@@ -43,7 +45,7 @@ enum Action : uint8_t {
     MODE_ACCEPT      = 2,
     MODE_TRIGGER     = 3,
     KEY_ADDED        = 4,
-    KEY_EXISTS       = 5,
+    BEEP             = 5,   // только служебное подтверждение, не «ключ существует»
     KEY_DELETED      = 6,
     BASE_CLEARED     = 7,
     MEMORY_FULL      = 8,
@@ -67,7 +69,19 @@ enum Action : uint8_t {
     MODE_LOCAL       = 26,
     MODE_NET_ONLY    = 27,
     MODE_NET_MQTT    = 28,
-    BEEP             = 5   // синоним KEY_EXISTS — короткий бип (совместимость)
+    KEY_EXISTS       = 29,
+    KEY_NOT_FOUND    = 30,
+    DOOR_OPEN        = 31,  // резерв: не озвучивать каждое открытие двери
+    KEY_EXPIRED      = 32,
+    EXIT_SCHEDULE_BLOCKED = 33,
+    RTC_ERROR        = 34,
+    RTC_RESTORED     = 35,
+    RELAY_ALARM      = 36,
+    DB_RESTORED      = 37,
+    DB_ERROR         = 38,
+    CONFIG_SAVE_ERROR = 39,
+    STORAGE_LOW      = 40,
+    EXIT_GRANTED     = 41
 };
 
 // Тихий режим (lock.quiet_mode из монолита): пропускаются ТОЛЬКО эти треки.
@@ -75,7 +89,8 @@ enum Action : uint8_t {
 // не ядра: у светофора тихий режим может значить другое).
 inline bool allowedInQuietMode(uint8_t actionTrack) {
     return actionTrack == DOOR_TIMEOUT || actionTrack == ALARM_FORCED ||
-           actionTrack == POWER_LOST;
+           actionTrack == POWER_LOST || actionTrack == RTC_ERROR ||
+           actionTrack == RELAY_ALARM || actionTrack == DB_ERROR;
 }
 
 // Приветствие по времени суток (папка 01)

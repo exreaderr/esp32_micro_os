@@ -1,11 +1,11 @@
 {
   "profile": "weather_gate",
   "version": "5.9.9",
-  "fw_md5": "c089d976259b411f2bcd96cc9bad947c",
-  "fs_md5": "fbde6759a63e43e347293b0ed90076f5",
+  "fw_md5": "d640446b0618584a481dde4bd4da3504",
+  "fs_md5": "2f67d7edd9e7322e903349d88b4a131c",
   "changelog": "Periodic production build update",
   "host": "weather_gate",
-  "profile_version": "0.9.10",
+  "profile_version": "0.9.11",
   "fw_url": "firmware.bin",
   "fs_url": "littlefs.bin"
 }

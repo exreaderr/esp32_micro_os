@@ -670,6 +670,7 @@ bool SmartLockUi::apiKeysRemove(const ShUiRequest& req, char* buf, size_t size,
     const char* id = req.getArg("id");
     bool ok = id && CardStore::getInstance().remove(id);
     if (!ok) status = 404;
+    if (ok) AudioService::getInstance().say("sl.key.deleted");
     snprintf(buf, size, ok ? "{\"ok\":1}" : "{\"err\":\"not_found\"}");
     return true;
 }
@@ -698,7 +699,13 @@ bool SmartLockUi::apiKeysClear(const ShUiRequest& req, char* buf, size_t size,
         snprintf(buf, size, "{\"err\":\"confirm=DELETE\"}");
         return true;
     }
-    CardStore::getInstance().clear();
+    bool ok = CardStore::getInstance().clear();
+    if (!ok) {
+        status = 500;
+        snprintf(buf, size, "{\"err\":\"fs\"}");
+        return true;
+    }
+    AudioService::getInstance().say("sl.base.cleared");
     snprintf(buf, size, "{\"ok\":1}");
     return true;
 }
@@ -720,6 +727,7 @@ bool SmartLockUi::apiMasterDelete(const ShUiRequest& req, char* buf,
             id[8] = '\0';
             bool ok = db.remove(id);
             if (!ok) status = 500;
+            if (ok) AudioService::getInstance().say("sl.key.deleted");
             snprintf(buf, size, ok ? "{\"ok\":1}" : "{\"err\":\"fs\"}");
             return true;
         }

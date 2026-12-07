@@ -17,10 +17,15 @@
 // нумерация была наследием времён, когда версия профиля совпадала с версией
 // ядра. Ведущий 0 = «это версия ПРОФИЛЯ», хвост 5.15 сохранён — профиль
 // прошёл путь и его история видна (решение владельца 08.09.2026).
+// 0.5.24: greeting-first /01 → /02 → /03/009; полный кросс-аудит служебных
+// фраз, сетевой антифлуд, новые вердикты доступа/выхода и профильные аварии.
+// Ядро остаётся 5.9.9; Safe Mode намеренно без голоса. Сирена — /04/099.mp3.
+// 0.5.23: name-first подготовлен и проверен, на рабочий замок не установлен.
+// 0.5.22: промежуточный вариант с /03/029.mp3 отклонён, к установке не принят.
 // 0.5.21: добавлена регистрация SmartLockStatusLed — иначе GPIO12 молчал.
 // 0.5.20: последняя вкладка «Настройки» — все видимые группы /api/config,
 // включая звук, индикацию и считыватель; ядро и схема конфигурации не меняются.
-#define MICROOS_PROFILE_VER 0.5.21
+#define MICROOS_PROFILE_VER 0.5.24
 
 #include <core/Version.h>
 #include <core/ModuleBase.h>
@@ -122,6 +127,10 @@ private:
     bool sayFiltered(const char* phrase, uint8_t actionTrack);
     /// Цепочка приветствия: время суток -> имя -> «доступ разрешён».
     void playGreeting(const SlUser* user);
+    /// Подтверждённые сетевые отключения; reconnect до таймера отменяет пару.
+    void tickVoiceTimers();
+    bool sayRateLimited(const char* phrase, uint8_t actionTrack,
+                        uint32_t& lastMs, uint32_t intervalMs);
 
     // --- Данные -----------------------------------------------------------------
     LockMode _mode = LockMode::NORMAL;
@@ -146,6 +155,32 @@ private:
     uint32_t _noiseWinStartMs = 0;
     uint32_t _noiseWinBits = 0;
     static constexpr uint32_t NOISE_WINDOW_MS = 500;
+
+    // 0.5.24: голосовая машина состояний сети/MQTT. Отключение озвучивается
+    // после 5 с устойчивости; короткий reconnect не порождает пару фраз.
+    enum class VoiceLinkState : uint8_t { UNKNOWN, UP, DOWN };
+    VoiceLinkState _netVoiceState = VoiceLinkState::UNKNOWN;
+    VoiceLinkState _mqttVoiceState = VoiceLinkState::UNKNOWN;
+    bool _netEverUp = false;
+    bool _mqttEverUp = false;
+    bool _netDownPending = false;
+    bool _mqttDownPending = false;
+    bool _netDownAnnounced = false;
+    bool _mqttDownAnnounced = false;
+    bool _mqttResumeAfterNet = false;
+    uint32_t _netDownSinceMs = 0;
+    uint32_t _mqttDownSinceMs = 0;
+    uint32_t _lastNetDownVoiceMs = 0;
+    uint32_t _lastMqttDownVoiceMs = 0;
+    static constexpr uint32_t LINK_DOWN_CONFIRM_MS = 5000;
+    static constexpr uint32_t LINK_DOWN_REPEAT_MS = 60000;
+
+    // Точечные системные уведомления: RTC по переходам, остальные — с
+    // ограничением повторов; LOW_SPACE не повторяется каждую минуту.
+    bool _rtcErrorAnnounced = false;
+    bool _storageLowVoiceDone = false;
+    uint32_t _lastConfigSaveErrorVoiceMs = 0;
+    static constexpr uint32_t SERVICE_VOICE_REPEAT_MS = 60000;
 
     // Последнее событие (для API)
     char _lastCard[9] = "None";

@@ -101,7 +101,9 @@ void SmartLockApp::start() {
     bus.subscribe(ACCESS_EVENT_UNLOCKED, this);    // окно «ожидаемого» открытия
     // Статусы инфраструктуры — озвучка (монолит: NET_OK/MQTT_OK/OTA)
     bus.subscribe(NET_EVENT_IP_CHANGED, this);
+    bus.subscribe(NET_EVENT_DISCONNECTED, this);
     bus.subscribe(SH_EVENT_MQTT_CONNECTED, this);
+    bus.subscribe(SH_EVENT_MQTT_DISCONNECTED, this);
     bus.subscribe(SH_EVENT_MQTT_MESSAGE, this);    // E2: команда от УД-хаба
     bus.subscribe(ACCESS_EVENT_LOCKED, this);      // E2: HA-состояние замка
     // E2: HA discovery — «open» от брокера -> remoteOpen (проброс ядра)
@@ -109,8 +111,28 @@ void SmartLockApp::start() {
     bus.subscribe(OTA_EVENT_STARTED, this);
     bus.subscribe(OTA_EVENT_SUCCESS, this);
     bus.subscribe(OTA_EVENT_FAILED, this);
+    bus.subscribe(TIME_EVENT_RTC_LOST, this);
+    bus.subscribe(TIME_EVENT_RTC_RESTORED, this);
+    bus.subscribe(CFG_EVENT_SAVE_FAILED, this);
+    bus.subscribe(STORAGE_EVENT_LOW_SPACE, this);
+    bus.subscribe(HEALTH_EVENT_CRITICAL, this);
+    bus.subscribe(sl_ev::dbIntegrityFail(), this);
     _started = true;
     log(LogLevel::Info, "SmartLockApp started, mode=NORMAL");
+
+    // Ранняя загрузка CardStore предшествует этой подписке: результат берём
+    // из сохранённых флагов, а не ждём уже прошедшее событие шины.
+    CardStore& cards = CardStore::getInstance();
+    if (cards.lastLoadFromBackup()) {
+        AudioService::getInstance().say("sl.db.restored");
+    } else if (cards.lastLoadFailed()) {
+        AudioService::getInstance().say("sl.db.error");
+    }
+    // Аналогично RTC: начальное состояние могло быть установлено до start().
+    if (!TimeService::getInstance().rtcAlive()) {
+        _rtcErrorAnnounced = true;
+        AudioService::getInstance().say("sl.rtc.error");
+    }
 
     // Погода от УД: HA (или своя метеостанция) публикует JSON в топик
     // lock.weather_topic. Пустой топик = карточка погоды выключена.
@@ -148,16 +170,22 @@ bool SmartLockApp::canHandleEvent(int32_t id) const {
            id == sl_ev::exitButton() || id == sl_ev::doorOpen() ||
            id == sl_ev::doorClosed() || id == ACCESS_EVENT_UNLOCKED ||
            id == ACCESS_EVENT_LOCKED ||
-           id == NET_EVENT_IP_CHANGED || id == SH_EVENT_MQTT_CONNECTED ||
+           id == NET_EVENT_IP_CHANGED || id == NET_EVENT_DISCONNECTED ||
+           id == SH_EVENT_MQTT_CONNECTED || id == SH_EVENT_MQTT_DISCONNECTED ||
            id == SH_EVENT_MQTT_MESSAGE ||
            id == OTA_EVENT_STARTED || id == OTA_EVENT_SUCCESS ||
-           id == OTA_EVENT_FAILED;
+           id == OTA_EVENT_FAILED || id == TIME_EVENT_RTC_LOST ||
+           id == TIME_EVENT_RTC_RESTORED || id == CFG_EVENT_SAVE_FAILED ||
+           id == STORAGE_EVENT_LOW_SPACE || id == HEALTH_EVENT_CRITICAL ||
+           id == sl_ev::dbIntegrityFail();
 }
 
 // ============================================================================
 // TICK: таймеры (тревога двери, веб-чтение)
 // ============================================================================
 void SmartLockApp::tick() {
+    tickVoiceTimers();
+
     // --- Тревога «дверь открыта долго» (строго 1 срабатывание) -------------
     LockControl& lock = LockControl::getInstance();
     if (lock.isDoorOpen() && !_doorAlarm) {
@@ -215,6 +243,47 @@ void SmartLockApp::tick() {
 }
 
 // ============================================================================
+// ОТЛОЖЕННЫЕ ГОЛОСОВЫЕ ПЕРЕХОДЫ
+// ============================================================================
+void SmartLockApp::tickVoiceTimers() {
+    const uint32_t now = millis();
+
+    if (_netDownPending && now - _netDownSinceMs >= LINK_DOWN_CONFIRM_MS) {
+        _netDownPending = false;
+        if (_netVoiceState == VoiceLinkState::DOWN &&
+            (_lastNetDownVoiceMs == 0 ||
+             now - _lastNetDownVoiceMs >= LINK_DOWN_REPEAT_MS)) {
+            if (sayFiltered("sl.net.error", sl_track::NET_ERROR)) {
+                _lastNetDownVoiceMs = now;
+                _netDownAnnounced = true;
+            }
+        }
+    }
+
+    if (_mqttDownPending && now - _mqttDownSinceMs >= LINK_DOWN_CONFIRM_MS) {
+        _mqttDownPending = false;
+        if (_netVoiceState == VoiceLinkState::UP &&
+            _mqttVoiceState == VoiceLinkState::DOWN &&
+            (_lastMqttDownVoiceMs == 0 ||
+             now - _lastMqttDownVoiceMs >= LINK_DOWN_REPEAT_MS)) {
+            if (sayFiltered("sl.mqtt.error", sl_track::MQTT_ERROR)) {
+                _lastMqttDownVoiceMs = now;
+                _mqttDownAnnounced = true;
+            }
+        }
+    }
+}
+
+bool SmartLockApp::sayRateLimited(const char* phrase, uint8_t actionTrack,
+                                  uint32_t& lastMs, uint32_t intervalMs) {
+    const uint32_t now = millis();
+    if (lastMs != 0 && now - lastMs < intervalMs) return false;
+    if (!sayFiltered(phrase, actionTrack)) return false;
+    lastMs = now;
+    return true;
+}
+
+// ============================================================================
 // СОБЫТИЯ
 // ============================================================================
 void SmartLockApp::onEvent(int32_t eventId, const ShEventData* data) {
@@ -268,17 +337,58 @@ void SmartLockApp::onEvent(int32_t eventId, const ShEventData* data) {
     }
     if (eventId == ACCESS_EVENT_LOCKED) { haPub("ha/lock", "locked"); return; }
 
-    // --- Инфраструктура: озвучка статусов (монолит, ч. 3) -----------------------
+    // --- Инфраструктура: переходы, а не повторы текущего состояния ------------
     if (eventId == NET_EVENT_IP_CHANGED) {
-        AudioService::getInstance().say("sl.net.ok");
+        const bool first = !_netEverUp;
+        const bool recovery = _netDownAnnounced;
+        _netEverUp = true;
+        _netVoiceState = VoiceLinkState::UP;
+        _netDownPending = false;
+        _netDownAnnounced = false;
+        // Если сам разрыв не был объявлен, MQTT-reconnect после него тоже
+        // молчит. После подтверждённого сбоя флаг восстановления сохраняем.
+        if (!recovery && !_mqttDownAnnounced) _mqttResumeAfterNet = false;
+        // IP A→B без разрыва молчит; короткий неподтверждённый разрыв тоже.
+        if (first || recovery) sayFiltered("sl.net.ok", sl_track::NET_OK);
+        return;
+    }
+    if (eventId == NET_EVENT_DISCONNECTED) {
+        if (_netVoiceState != VoiceLinkState::DOWN) {
+            _netVoiceState = VoiceLinkState::DOWN;
+            _netDownPending = true;
+            _netDownSinceMs = millis();
+        }
+        // MQTT-down здесь — следствие сети, а не самостоятельная авария.
+        _mqttResumeAfterNet = _mqttResumeAfterNet ||
+                              _mqttVoiceState == VoiceLinkState::UP;
+        _mqttVoiceState = VoiceLinkState::DOWN;
+        _mqttDownPending = false;
+        // Уже объявленная самостоятельная потеря MQTT не затирается.
         return;
     }
     if (eventId == SH_EVENT_MQTT_CONNECTED) {
-        AudioService::getInstance().say("sl.mqtt.ok");
+        const bool first = !_mqttEverUp;
+        const bool recovery = _mqttDownAnnounced || _mqttResumeAfterNet;
+        _mqttEverUp = true;
+        _mqttVoiceState = VoiceLinkState::UP;
+        _mqttDownPending = false;
+        _mqttDownAnnounced = false;
+        _mqttResumeAfterNet = false;
+        if (first || recovery) sayFiltered("sl.mqtt.ok", sl_track::MQTT_OK);
         // E2: устройство объявляет себя само (конфиги retained — брокер
         // раздаст их Home Assistant даже после рестарта любого из нас)
         publishHaDiscovery();
         publishHaStates();
+        return;
+    }
+    if (eventId == SH_EVENT_MQTT_DISCONNECTED) {
+        if (_mqttVoiceState == VoiceLinkState::DOWN) return;
+        const bool wasUp = _mqttVoiceState == VoiceLinkState::UP;
+        _mqttVoiceState = VoiceLinkState::DOWN;
+        if (wasUp && _netVoiceState == VoiceLinkState::UP) {
+            _mqttDownPending = true;
+            _mqttDownSinceMs = millis();
+        }
         return;
     }
     if (eventId == SH_EVENT_MQTT_MESSAGE && data) {
@@ -293,10 +403,55 @@ void SmartLockApp::onEvent(int32_t eventId, const ShEventData* data) {
         AudioService::getInstance().say("sl.ota.start");   return;
     }
     if (eventId == OTA_EVENT_SUCCESS) {
+        // Web-upload: code=размер записанного образа, через 1,5 с reboot —
+        // длинная фраза может оборваться. code=0 — post-boot validation,
+        // только этот подтверждённый успех и озвучиваем.
+        if (data != nullptr && data->code > 0) return;
         AudioService::getInstance().say("sl.ota.success"); return;
     }
     if (eventId == OTA_EVENT_FAILED) {
         AudioService::getInstance().say("sl.ota.failed");  return;
+    }
+
+    // --- Профильные системные уведомления -------------------------------------
+    if (eventId == TIME_EVENT_RTC_LOST) {
+        if (!_rtcErrorAnnounced) {
+            _rtcErrorAnnounced = true;
+            AudioService::getInstance().say("sl.rtc.error");
+        }
+        return;
+    }
+    if (eventId == TIME_EVENT_RTC_RESTORED) {
+        if (_rtcErrorAnnounced) {
+            _rtcErrorAnnounced = false;
+            sayFiltered("sl.rtc.restored", sl_track::RTC_RESTORED);
+        }
+        return;
+    }
+    if (eventId == CFG_EVENT_SAVE_FAILED) {
+        sayRateLimited("sl.config.save_error", sl_track::CONFIG_SAVE_ERROR,
+                       _lastConfigSaveErrorVoiceMs, SERVICE_VOICE_REPEAT_MS);
+        return;
+    }
+    if (eventId == STORAGE_EVENT_LOW_SPACE) {
+        if (!_storageLowVoiceDone) {
+            _storageLowVoiceDone = true;
+            sayFiltered("sl.storage.low", sl_track::STORAGE_LOW);
+        }
+        return;
+    }
+    if (eventId == HEALTH_EVENT_CRITICAL) {
+        // Не озвучиваем все HEALTH_CRITICAL одной фразой: только точную
+        // профильную аварию, остальные причины остаются в журнале ПАЗ.
+        if (data != nullptr && strcmp(data->payload, "RELAY_STICK_ALARM") == 0) {
+            AudioService::getInstance().say("sl.relay.alarm");
+        }
+        return;
+    }
+    if (eventId == sl_ev::dbIntegrityFail() && data != nullptr) {
+        AudioService::getInstance().say(
+            data->code == 0 ? "sl.db.error" : "sl.db.restored");
+        return;
     }
 }
 
@@ -316,6 +471,8 @@ void SmartLockApp::handleCard(const char* cardHex) {
             postEvent(sl_ev::masterLearned(), nullptr);
             AudioService::getInstance().say("sl.key.added");
             log(LogLevel::Info, "MASTER learned on empty db: %s", cardHex);
+        } else {
+            AudioService::getInstance().say("sl.db.error");
         }
         return;
     }
@@ -325,7 +482,7 @@ void SmartLockApp::handleCard(const char* cardHex) {
     //    Идея AccessManager.blockUser мёртвой ветки: гасим без удаления —
     //    имя/трек/статистика сохраняются для разбора полётов.
     if (u && u->blocked) {
-        denyAccess(cardHex, SlDenyReason::BLOCKED_CARD, "sl.access.denied");
+        denyAccess(cardHex, SlDenyReason::BLOCKED_CARD, "sl.blocked.admin");
         return;
     }
 
@@ -342,7 +499,10 @@ void SmartLockApp::handleCard(const char* cardHex) {
         if (now == 0 || (uint32_t)now > u->expiry) {
             log(LogLevel::Warning, "temporary key %s: %s", cardHex,
                 now == 0 ? "time invalid — Fail-Secure deny" : "expired");
-            denyAccess(cardHex, SlDenyReason::EXPIRED, "sl.access.denied");
+            // При мёртвом RTC не утверждаем, что срок истёк: это отдельная
+            // авария часов. Для карты остаётся честный общий отказ.
+            denyAccess(cardHex, SlDenyReason::EXPIRED,
+                       now == 0 ? "sl.access.denied" : "sl.key.expired");
             return;
         }
     }
@@ -351,9 +511,10 @@ void SmartLockApp::handleCard(const char* cardHex) {
     if (_mode == LockMode::ACCEPT) {
         if (!u) {
             if (!db.add(cardHex, "Новый жилец", KeyType::PERMANENT, 0, 0)) {
-                AudioService::getInstance().say("sl.memory.full");
+                // Одна причина — один вердикт: переполнение не смешиваем с
+                // ошибкой сохранения и не добавляем вторую фразу 010.
                 denyAccess(cardHex, SlDenyReason::UNKNOWN_CARD,
-                           "sl.access.denied");
+                           db.isFull() ? "sl.memory.full" : "sl.db.error");
                 return;
             }
             AudioService::getInstance().say("sl.key.added");
@@ -367,7 +528,7 @@ void SmartLockApp::handleCard(const char* cardHex) {
 
     // 6. Обычный проход
     if (!u) {
-        denyAccess(cardHex, SlDenyReason::UNKNOWN_CARD, "sl.access.denied");
+        denyAccess(cardHex, SlDenyReason::UNKNOWN_CARD, "sl.key.not_found");
         return;
     }
     if (u->type == (uint8_t)KeyType::ONETIME) {
@@ -407,9 +568,9 @@ void SmartLockApp::handleExitButton() {
     // ACCESS_EVENT_UNLOCKED (от LockControl) / ACCESS_EVENT_DENIED.
     if (allowed) {
         LockControl::getInstance().openPulse(SlOpenSource::BUTTON, "EXIT_BTN");
-        sayFiltered("sl.beep", sl_track::BEEP);
+        sayFiltered("sl.exit.granted", sl_track::EXIT_GRANTED);
     } else {
-        denyAccess("EXIT_BTN", SlDenyReason::SCHEDULE_BLOCK, "sl.blocked.admin");
+        denyAccess("EXIT_BTN", SlDenyReason::SCHEDULE_BLOCK, "sl.exit.schedule");
     }
 }
 
@@ -494,7 +655,9 @@ void SmartLockApp::playGreeting(const SlUser* user) {
         audio.say("sl.access.granted");
         return;
     }
-    // Цепочка монолита: время суток → имя → «доступ разрешён»
+    // 0.5.24: принятый greeting-first — приветствие → обращение → вердикт.
+    // Паузу клона специально не сокращаем; упреждающих команд нет. Файлы и
+    // ядерный AudioService не меняются.
     struct tm t;
     uint8_t hour = 12;
     if (TimeService::getInstance().getLocalTime(t)) hour = (uint8_t)t.tm_hour;
@@ -503,8 +666,8 @@ void SmartLockApp::playGreeting(const SlUser* user) {
     };
     uint8_t g = sl_track::timeOfDayTrack(hour);   // 1..4
     audio.say(GREET[g - 1]);
-    // Имя жильца — динамический контент: прямой адрес (папка 02)
-    audio.sayRaw(sl_track::FOLDER_NAMES, user->track, (uint8_t)SndPriority::Ambient);
+    audio.sayRaw(sl_track::FOLDER_NAMES, user->track,
+                 (uint8_t)SndPriority::Ambient);
     audio.say("sl.access.granted");
 }
 
