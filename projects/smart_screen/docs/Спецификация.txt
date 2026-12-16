@@ -1,0 +1,3 @@
+TabloMsg.txt- константы сообщений
+TabloMkTemplates.txt- функции
+TabloMk.txt- сборка сообщений

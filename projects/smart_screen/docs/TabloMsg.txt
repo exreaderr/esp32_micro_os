@@ -1,0 +1,46 @@
+-- Server : hostora -- 
+
+USE [PM]
+GO
+
+ALTER VIEW [dbo].[TabloMessages] 
+AS 
+select Id = 15, Name = 'Счастливого пути', DinamicTextFlag = 0, MessagePriority = 1
+union all select 16, 'Нет доступа. Протрите номер / подъезжайте медленно', 0, 2
+union all select 17, 'Протрите номер', 0, 2
+union all select 18, 'Добро пожаловать', 0, 1
+union all select 19, 'Платная парковка', 1, 1
+union all select 20, 'Оплатите на ParkingMaestro.ru', 1, 1
+union all select 21, 'Оплатите по QR коду', 1, 1
+union all select 23, 'Нет свободных мест', 1, 2
+union all select 24, '', 1, 1
+union all select 25, 'Не осталось бесплатных въездов, Оплатите на ParkingMaestro.ru', 1, 2
+union all select 26, 'Освободите проезд', 0, 2
+union all select 27, 'Въезд не найден. Обратитесь в охрану', 0, 2
+union all select 28, 'Считывание номера', 0, 2
+union all select 29, 'Включен антиугон', 0, 2
+union all select 30, 'Техническое сообщение для модуля шлагбаум', 0, 2
+union all select 31, 'Запрещен въезд одновременно более N авто', 1, 2
+union all select 32, 'Гостевой визит 3 часа бесплатно', 1, 1
+union all select 35, 'Машина в черном списке. Обратитесь в УК', 0, 2
+union all select 36, 'Запрет выезда. Обратитесь к диспетчеру', 0, 2
+union all select 37, 'Въезд закрыт до', 1, 2
+union all select 38, 'Доступ только УК', 0, 2
+union all select 39, 'Доступ только грузовым', 0, 2
+union all select 40, 'Доступ только грузовым и УК', 0, 2
+union all select 41, 'Въезд закрыт по времени', 0, 2
+union all select 42, 'Автомобиль въехал или выехал менее 30 сек назад', 0, 2
+union all select 43, 'Гостевой визит окончен. Запросите новый', 0, 2
+union all select 14, 'ParkingMaestro.ru', 0, 3
+union all select 45, 'Въезд временно закрыт. Администрация', 0, 2
+union all select 46, 'Протрите номер. Отъедьте. Подъедьте', 0, 2
+union all select 47, 'Проезд через диспетчера', 0, 2
+union all select 48, 'Закрыто до', 0, 2
+union all select 22, 'ParkingMaestro.ru Свободно:', 1, 3
+union all select 49, 'На погашение долга - N д.', 1, 2
+union all select 50, 'Нет доступа. Протрите номер / подъезжайте медленно', 0, 2
+union all select 51, 'Проезжайте', 0, 2
+union all select 52, 'Добавьте машину в личный кабинет', 0, 1
+union all select 53, 'Проезд закрыт', 0, 1
+union all select 54, 'Проезд открыт', 0, 1
+union all select 55, 'Долг. Оплатите или нажмите кнопку у ШБ', 1, 2

@@ -1,0 +1,1471 @@
+-- Server : hostora -- 
+
+USE [PM]
+GO
+ALTER   procedure [dbo].[TabloMk]
+@CamId int = null,					-- Камера к которой привязано табло, указать либо этот параметр либо @TabloIP
+@TabloIP VarChar(50) = null,
+@internalCallFlag bit = 0,
+@Action int = 0,
+-- 0 - Очистить табло
+-- 1 - Очистить тестовое табло в нашем кабинете
+-- 2 - Яркость табло. Смотрим на опции Утро/Вечер, часовой пояс
+-- 3 - Перезагрузить табло
+-- 4 - Перезапуск рекламы
+
+-- 14 - Реклама
+-- 15 - Счасливого пути
+-- 16 - Нет доступа. Проверьте и протрите номер. Обратитесь в УК  (Вьезд)
+-- 17 - Протрите номер
+-- 18 - Добро пожаловать
+-- 19 - Платная парковка
+-- 20 - Оплатите на ParkingMaestro.ru
+-- 21 - Оплатите по QR коду
+-- 22 - Количество свободных мест
+-- 23 - Нет свободных мест
+-- 24 - Осталось бесплатных въездов, Оплатите на ParkingMaestro.ru
+-- 25 - Не сталось бесплатных въездов, Оплатите на ParkingMaestro.ru
+-- 26 - Выезжает машина. Освободите проезд
+-- 27 - Заезд не найден. Обратитесь в охрану
+-- 28 - Считывание номера
+-- 29 - Включен антиугон
+-- 30 - техническое сообщение для модуля шлагбаум
+-- 31 - Запрещен въезд одновременно более N авто. А000AA54, А001AA54 уже на парковке
+-- 32 - Гостевой визит 3 часа бесплатно
+-- 33 - Номер и ParkingMaestro.ru
+-- 34 - Тест Соловьи
+-- 35 - Машина в черном списке. Обратитесь в УК
+-- 36 - Запрет выезда. Обратитесь к диспетчеру
+-- 37 - Въезд закрыт до
+-- 38 - Доступ только УК
+-- 39 - Доступ только грузовым
+-- 40 - Доступ только грузовым и УК
+-- 41 - Въезд закрыт по времени
+-- 42 - Автомобиль въехал или выехал менее 30 сек назад
+-- 43 - Гостевой визит окончен. Запросите новый
+-- 44 - Произвольный статический текст
+-- 45 - Проезд временно закрыт. Администрация
+-- 46 - Протрите номер. Отъедьте. Подъедьте
+-- 47 - Проезд через диспетчера
+-- 48 - Закрыто до
+-- 49 - На погашение долга
+-- 50 - Нет доступа. Проверьте и протрите номер (ВЫезд)
+-- 51 - Проезжайте
+-- 52 - Добавьте машину в личный кабинет
+-- 53 - Проезд закрыт
+-- 54 - Проезд открыт
+-- 55 - Долг. Оплатите или нажмите кнопку
+@Text1 VarChar(255) = null,
+@Text2 varchar(255) = null,
+@CarNumber varchar(50) = null,
+@TextStr VarChar(255) = null,
+@BrightHand int = null,
+@Text3 varchar(255) = null
+as
+set nocount on 
+
+
+----- Через BBTEst
+--if @CamId in (201,203,  81,82,83,84,85,86,87,88,89,  101,102,  165,166,  161,162,163, 221,222,223, 251,252,253,254,255,  301,302,303, 41,42,44,45,46,47,48, 231,232,233,234) begin
+--   exec MARS.TD.dbo.TabloMk @CamId = @CamId, @TabloIP = @TabloIP, @internalCallFlag = @internalCallFlag, @Action = @Action, @Text1 = @Text1, @Text2 = @Text2,
+--                            @CarNumber = @CarNumber, @TextStr = @TextStr, @BrightHand = @BrightHand, @Text3 = @Text3
+--   Update Cameras
+--   set tabloErrorCount  = 0
+--   where Id in (201,203,  81,82,83,84,85,86,87,88,89,  101,102,  165,166,  161,162,163, 221,222,223, 251,252,253,254,255,  301,302,303, 41,42,44,45,46,47,48, 231,232,233,234)
+--   RETURN
+--end
+
+/*
+Тестирование табло
+exec TabloMk @TabloIP='192.168.43.102', @Text1='102 два', @internalCallFlag = 1,@BrightHand = 255, @action =15
+*/
+
+declare @Object int, @rc  int, @src VarChar(255), @desc VarChar(255), @POST_STR VarChar (max) = '', @ApiUrl VarChar(max), @PortNum VarChar(20), @IP VarChar(20)
+       ,@color int, @setTravelTime bit, @myTabloMessage int, @myTabloCarNumber varchar(50), @tabloErrorCount int, @moveTo int = -200, @moveSpeed int = 2
+       ,@moveStep int = 2, @tabloBoldFlag bit = 0, @DateCreate datetime = null, @DateSend datetime = null, @NoNeedSendFlag bit = null, @myTabloText varchar(max) = null
+       ,@DinamicTextFlag bit = null, @additionalCamId int = null, @additionalTabloMessage int = null, @additionalTabloMessageDate datetime = null
+       ,@additionalTabloCarNumber varchar(50) = null, @additionalTabloText varchar(max) = null, @HourMorning int, @HourEvening int, @ServerTimeZone int, @TabloTimeZone int
+       ,@bright int, @TabloRequest varchar(max), @SkipMessage bit = 0, @CharDiff int = 0, @TimeDiff int = null, @TimeDebug bit = 0, @logTabloMessage int = null
+       ,@logTabloCarNumber varchar(50), @logTabloText varchar(max) = null, @parkomatTypeId int = null, @parkId int = null, @MovsViaDispatcherFlag bit = 0
+       ,@carDolg varchar(255) = null, @CalcSaldoOnEnterFlag bit = 0, @ArchCar VarChar(255) = '', @UseTestServer bit = 0, @TabloCarNumber varchar(50) = null
+       ,@SupportPhone varchar(50) = null
+
+--if db_name() = 'pmtest' and @CamId in (201,203,  81,82,83,84,85,86,87,88,89,  101,102,  165,166,  161,162,163, 221,222,223, 251,252,253,254,255,  301,302,303, 41,42,44,45,46,47,48, 231,232,233,234)
+--   set @UseTestServer = 1
+
+create table #text(
+Res text)
+
+select @HourMorning = Convert(int, Val) from Options where Id = 1001
+select @HourEvening = Convert(int, Val) from Options where Id = 1002
+select @ServerTimeZone = Convert(int, Val) from Options where Id = 1003
+
+-- Получаем информацию о текущей камере
+select @IP = TabloIP
+   --, @tabloBoldFlag = isnull(Cameras.TabloBoldFlag, 0)
+   , @myTabloMessage = TabloMsgId
+   , @myTabloCarNumber = TabloCarNumber
+   , @tabloErrorCount = tabloErrorCount
+   , @myTabloText = isnull(TabloMessageText, '')
+   , @parkomatTypeId = isnull(Cameras.ParkomatTypeId, 0)
+   , @parkId = cameras.ParkId
+   , @MovsViaDispatcherFlag = isnull(parks.MovsViaDispatcherFlag, 0)
+   , @CalcSaldoOnEnterFlag = isnull(parks.CalcSaldoOnEnterFlag, 0)
+   , @TabloTimeZone = IsNull(TabloTimeZone,0)
+   , @SupportPhone = isnull(dbo.CellPhoneNorm(Cameras.SupportPhone), '')
+from Cameras
+join Parks on Cameras.ParkId = Parks.Id
+where Cameras.Id = @CamId
+
+--if @CamId in (505, 506)
+--   set @TimeDebug = 1
+
+set @tabloBoldFlag = 1
+
+--if @CamId is null
+--   select @tabloBoldFlag=1
+
+select @NoNeedSendFlag = convert(bit, 1)
+
+select @IP = isnull(@TabloIP, @IP)
+select @PortNum = '20108'
+select @CarNumber = upper(@CarNumber)
+
+if @parkId is null
+   select top 1 @parkId = cameras.ParkId
+   from Cameras 
+   where TabloIP = @IP
+   order by Cameras.Id
+
+--((598600.2793)) Убираем join на Cameras
+-- Получаем информацию из ТаблоЛог
+select top 1 
+    @logTabloMessage = TabloLog.TabloMsgId
+   , @logTabloCarNumber = TabloLog.CarNumber   
+   , @logTabloText = isnull(TabloLog.TabloMsgText, '')   
+from TabloLog
+where TabloLog.CameraId = @CamId
+--join Cameras on TabloLog.CameraId = Cameras.Id
+--         and Cameras.Enabled = 1
+--         and Cameras.TabloIP = @IP
+order by TabloLog.id desc
+
+--ВРЕМЕННО для теста
+--if @CamId not in (84, 86) 
+--   RETURN
+
+-- Проверяем, есть ли другие камеры с тем же табло
+if @CamId is not null and @Action not in (2) begin
+   
+   if @TimeDebug = 1 begin
+      insert into Debug(StepName, CurDate, Msg, LoginId)
+      select 'TabloMultiCam', getdate(), 'Начало проверки нескольких камер для CamId = '+convert(varchar, @CamId)+', Action = '+convert(varchar, @Action)+', CarNumber = '+isnull(@CarNumber, 'NULL'), dbo.Iam()
+   end
+
+   -- Ищем другие камеры с тем же IP табло
+   select @additionalCamId = Id
+      , @additionalTabloMessage = TabloMsgId
+      , @additionalTabloMessageDate = TabloMessageDate
+      , @additionalTabloCarNumber = TabloCarNumber
+      , @additionalTabloText = TabloMessageText
+   from Cameras 
+   where (
+         TabloIP = @IP 
+         and Id <> @CamId
+         and TabloIP is not null 
+         and TabloIP <> ''
+         )
+   
+   if @TimeDebug = 1 begin
+      insert into Debug(StepName, CurDate, Msg, LoginId)
+      select 'TabloMultiCam', getdate(), 'CamID='+convert(varchar, @CamId)+' с номером: '+isnull(@CarNumber, 'NULL') + ' Найдена дополнительная камера: '+convert(varchar, isnull(@additionalCamId, 0))+' с номером: '+isnull(@additionalTabloCarNumber, 'NULL'), dbo.Iam()
+   end
+   -- Если найдена дополнительная камера с тем же табло
+   if @additionalCamId is not null begin
+      
+      if @TimeDebug = 1 begin
+         insert into Debug(StepName, CurDate, Msg, LoginId)
+         select 'TabloMultiCam', getdate(), 'Найдена дополнительная камера: '+convert(varchar, @additionalCamId)+' с номером: '+isnull(@additionalTabloCarNumber, 'NULL')+' и сообщением: '+convert(varchar, isnull(@additionalTabloMessage, 0)), dbo.Iam()
+      end
+      -- Случай 1: Обе камеры распознали один и тот же номер
+      if isnull(@CarNumber, '') = isnull(@additionalTabloCarNumber, '') and isnull(@CarNumber, '') != '' begin
+         if @TimeDebug = 1 begin
+            insert into Debug(StepName, CurDate, Msg, LoginId)
+            select 'TabloMultiCam', getdate(), 'Случай 1: Одинаковые номера на обеих камерах. Пропускаем отправку для CamId = '+convert(varchar, @CamId), dbo.Iam()
+         end
+
+         -- Обновляем поля для текущей камеры как у дополнительной
+         update Cameras set 
+            TabloCarNumber = @additionalTabloCarNumber,
+            TabloMsgId = @additionalTabloMessage,
+            TabloMessageDate = @additionalTabloMessageDate,
+            TabloMessageText = @additionalTabloText
+         where Id = @CamId
+         and (
+                     isnull(TabloCarNumber, '') <> isnull(@additionalTabloCarNumber, '')
+                     or isnull(TabloMsgId, 0) <> isnull(@additionalTabloMessage, 0)
+                     or isnull(TabloMessageDate, getdate()) <> isnull(@additionalTabloMessageDate, getdate())
+                     or isnull(TabloMessageText, '') <> isnull(@additionalTabloText, '')
+                  )
+         
+         select @SkipMessage = 1
+      end
+      -- Случай 2: Текущая камера теряет номер, проверяем действительно ли другая камера активна
+      else if (isnull(@CarNumber, '') = '' or @CarNumber is null) 
+            and isnull(@additionalTabloCarNumber, '') != '' 
+            and @additionalTabloMessage not in (0, 1, 2, 14, 22, 28, 30) begin
+   
+         -- Проверяем, есть ли недавние движения для номера с другой камеры
+         declare @RecentMovement bit = 0
+         select @RecentMovement = 1
+         from MovHistory 
+         where CamId = @additionalCamId 
+               and CarNumber = @additionalTabloCarNumber
+               and datediff(second, CamTime, getdate()) <= 5  -- Движение не старше 5 сек
+   
+         if @RecentMovement = 1 begin
+            if @TimeDebug = 1 begin
+               insert into Debug(StepName, CurDate, Msg, LoginId)
+               select 'TabloMultiCam', getdate(), 'Случай 2: Текущая камера теряет номер, но другая камера действительно активна. Пропускаем отправку. ', dbo.Iam()
+            end
+
+            update Cameras set 
+               TabloCarNumber = NULL,
+               TabloMsgId = NULL, 
+               TabloMessageDate = NULL,
+               TabloMessageText = NULL
+            where Id = @CamId
+            and (
+               TabloCarNumber is not null
+               or TabloMsgId is not null
+               or TabloMessageDate is not null
+               or TabloMessageText is not null
+            )
+            if isnull(@logTabloMessage, 0) = isnull(@additionalTabloMessage, 0) and isnull(@logTabloCarNumber, '') = isnull(@additionalTabloCarNumber, '')
+               select @SkipMessage = 1
+            else begin
+               select @Action = @additionalTabloMessage, @CarNumber = @additionalTabloCarNumber, @TextStr =@additionalTabloText 
+            end
+         end
+         else begin
+            if @TimeDebug = 1 begin
+               insert into Debug(StepName, CurDate, Msg, LoginId)
+               select 'TabloMultiCam', getdate(), 'Случай 2: Текущая камера теряет номер, но у другой камеры нет активных движений. Разрешаем отправку.', dbo.Iam()
+            end
+            select @SkipMessage = 0  -- Разрешаем отправку - другая камера неактивна
+         end
+      end
+      -- Случай 3: Номера отличаются не более чем на 3 символа и разница во времени не более 3 сек
+      else if isnull(@CarNumber, '') != '' and isnull(@additionalTabloCarNumber, '') != '' begin
+         
+         -- Проверяем разницу символов с помощью функции
+         select @CharDiff = dbo.tmpCountStringDifferences(@CarNumber, @additionalTabloCarNumber)
+
+         if @TimeDebug = 1 begin
+            insert into Debug(StepName, CurDate, Msg, LoginId)
+            select 'TabloMultiCam', getdate(), 'Случай 3: Разница символов = '+convert(varchar, @CharDiff)+', Разница времени = '+isnull(convert(varchar, @TimeDiff), 'NULL'), dbo.Iam()
+         end
+
+         if @CharDiff <= 3 begin
+            if @TimeDebug = 1 begin
+               insert into Debug(StepName, CurDate, Msg, LoginId)
+               select 'TabloMultiCam', getdate(), 'Случай 3: Одна машина. Выбираем камеру для отправки сообщения', dbo.Iam()
+            end
+
+            -- Определяем приоритет сообщений
+            declare @CurrentPriority int, @AdditionalPriority int
+            select @CurrentPriority = isnull(MessagePriority, 100) from TabloMessages where Id = @Action
+            select @AdditionalPriority = isnull(MessagePriority, 100) from TabloMessages where Id = @additionalTabloMessage
+            
+            -- Если приоритет совпадает, смотрим на поздний TabloMessageDate
+            if @CurrentPriority = @AdditionalPriority begin
+               if @additionalTabloMessageDate > getdate() begin
+                  if @TimeDebug = 1 begin
+                     insert into Debug(StepName, CurDate, Msg, LoginId)
+                     select 'TabloMultiCam', getdate(), 'Случай 3: Пропускаем - у дополнительной камеры более поздняя дата сообщения', dbo.Iam()
+                  end                  
+
+                  select @SkipMessage = 1
+               end
+            end
+            -- Если у текущего сообщения более низкий приоритет
+            else if @CurrentPriority > @AdditionalPriority begin
+               if @TimeDebug = 1 begin
+                  insert into Debug(StepName, CurDate, Msg, LoginId)
+                  select 'TabloMultiCam', getdate(), 'Случай 3: Пропускаем - у текущего сообщения более низкий приоритет', dbo.Iam()
+               end
+                
+               select @SkipMessage = 1
+            end
+         end
+      end
+      -- Случай 4: На обеих камерах нет автомобильного номера - проверяем дублирование сообщений
+      else if isnull(@CarNumber, '') = '' and isnull(@additionalTabloCarNumber, '') = '' begin
+         if @TimeDebug = 1 begin
+            insert into Debug(StepName, CurDate, Msg, LoginId)
+            select 'TabloMultiCam', getdate(), 'Случай 4: На обеих камерах нет номера. Проверяем дублирование сообщений.', dbo.Iam()
+         end
+   
+         -- Проверяем, не отображается ли уже такое же сообщение на другой камере
+         if @Action = @additionalTabloMessage begin
+            if @TimeDebug = 1 begin
+               insert into Debug(StepName, CurDate, Msg, LoginId)
+               select 'TabloMultiCam', getdate(), 'Случай 4: Пропускаем - на другой камере уже отображается такое же сообщение: '+convert(varchar, @Action), dbo.Iam()
+            end
+            -- Обновляем поля для текущей камеры как у дополнительной
+            update Cameras set 
+               TabloCarNumber = @additionalTabloCarNumber,
+               TabloMsgId = @additionalTabloMessage,
+               TabloMessageDate = @additionalTabloMessageDate,
+               TabloMessageText = @additionalTabloText
+            where Id = @CamId
+            and (
+                     isnull(TabloCarNumber, '') <> isnull(@additionalTabloCarNumber, '')
+                     or isnull(TabloMsgId, 0) <> isnull(@additionalTabloMessage, 0)
+                     or isnull(TabloMessageDate, getdate()) <> isnull(@additionalTabloMessageDate, getdate())
+                     or isnull(TabloMessageText, '') <> isnull(@additionalTabloText, '')
+                  )
+      
+            --select @SkipMessage = 1 --21.11.2025 Похоже лишнее
+         end
+         else begin
+            if @TimeDebug = 1 begin
+               insert into Debug(StepName, CurDate, Msg, LoginId)
+               select 'TabloMultiCam', getdate(), 'Случай 4: Разрешаем отправку - сообщения разные. Текущее: '+convert(varchar, @Action)+', Другое: '+convert(varchar, isnull(@additionalTabloMessage, 0)), dbo.Iam()
+            end
+            select @SkipMessage = 0 -- разрешаем отправку!            
+         end
+      end     
+   end
+   
+   if @SkipMessage = 1 begin
+      if @TimeDebug = 1 begin
+         insert into Debug(StepName, CurDate, Msg, LoginId)
+         select 'TabloMultiCam', getdate(), 'Пропуск отправки сообщения для CamId = '+convert(varchar, @CamId), dbo.Iam()
+      end
+      return
+   end
+end
+
+--Временно для теста
+--if db_name() = 'pmtest' and @CamId in (84, 86) begin
+--   select @IP = '192.168.5.199'
+--end
+
+--24.07.2025 для сообщений, которые могут меняться, используем DinamicTextFlag и проверяем то, что в данный момент на табло, с новым текстом
+select @DinamicTextFlag = isnull(TabloMessages.DinamicTextFlag, 0)
+from TabloMessages 
+where Id = @Action
+
+-- Перед условием выхода добавим
+if @TimeDebug = 1 begin
+   insert into Debug(StepName, CurDate, Msg, LoginId)
+   select 'TabloMk_BeforeExitCheck', getdate(), 'Проверка выхода: myTabloMessage='+convert(varchar, isnull(@myTabloMessage,0))+
+          ', Action='+convert(varchar, isnull(@Action,0))+
+          ', myTabloCarNumber='+isnull(@myTabloCarNumber, 'NULL')+
+          ', CarNumber='+isnull(@CarNumber, 'NULL')+
+          ', internalCallFlag='+convert(varchar, @internalCallFlag)
+          ,dbo.Iam()
+end
+
+if isnull(@myTabloMessage, 0) = isnull(@Action, 0) and isnull(@myTabloCarNumber, '') = isnull(@CarNumber, '') and @internalCallFlag = 0
+   and isnull(@DinamicTextFlag,0) = 0   
+	begin
+      if @TimeDebug = 1 begin      
+         insert into Debug(StepName, CurDate, Msg, LoginId)
+         select 'TabloMk_Exit', getdate(), 'Выход: сообщение уже отображается', dbo.Iam()
+      end
+   return
+end
+
+	
+if exists (select 1 from cameras where id = @camId and TabloCmDatabase > '') begin
+	execute parkomatMk @CamId = @camId, @Action = @Action, @CarNumber = @CarNumber, @internalCallFlag = @internalCallFlag
+	return
+end
+	
+begin try
+
+--*******************************************************************************
+-- 0 - Очистить табло
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 0, @internalCallFlag = 1
+--*******************************************************************************
+if @Action = 0 begin
+   select @POST_STR = '"cls":"1"'
+   select @action = null
+   select @text1 = 'Очистка табло'
+   if @TimeDebug = 1 begin
+      insert into Debug(StepName, CurDate, Msg, LoginId)
+      select 'Tablo', getdate(), 'CLS CamId = '+convert(varchar, isnull(@CamId, 0)), dbo.Iam()
+   end
+end  
+
+--*******************************************************************************
+-- 1 - Очистить тестовое табло в нашем кабинете
+-- execute TabloMk @action = 1, @internalCallFlag = 1
+--*******************************************************************************
+if @Action = 1 begin	
+	if exists (select 1 from cameras where TabloMsgId not in (14, 22))
+		return
+	
+	select @IP = '192.168.5.189'
+	select @POST_STR = '"cls":"1"'
+end 
+
+--*******************************************************************************
+-- 2 - Яркость табло. Смотрим на опции Утро/Вечер, часовой пояс
+-- execute TabloMk @action = 2, @TabloIP = '192.168.5.245', @internalCallFlag = 1
+--*******************************************************************************
+if @Action = 2 begin
+
+   if isnull(@TabloIP, '') <> ''
+      select @TabloTimeZone = IsNull(TabloTimeZone,0) 
+      from Cameras
+      where TabloIP = @TabloIP
+   else
+      select @TabloTimeZone = IsNull(TabloTimeZone,0) 
+      from Cameras
+      where Cameras.id = @CamId
+
+   if IsNull(@HourMorning,0)>0 and Isnull(@HourEvening,0)>0 and IsNull(@ServerTimeZone,0)<>0  and IsNull(@TabloTimeZone,0)<>0 begin
+      if DatePart(hh, GetDate())+(@TabloTimeZone - @ServerTimeZone) between @HourMorning and @HourEvening-1
+         select @bright = 255
+      else
+         select @bright = 120
+   end
+   select @bright = IsNull(@bright, 255)
+   select @bright = IsNull(@BrightHand,@bright)
+   select @POST_STR = '"bright":"'+Convert(VarChar,@bright)+'"'
+   select @action = null
+end
+
+--*******************************************************************************
+-- 3 - Перезагрузить табло
+-- execute TabloMk @action = 3, @internalCallFlag = 1
+--*******************************************************************************
+if @Action = 3 begin	
+	--select @POST_STR = '"RestartNow":"1"'
+   --select @POST_STR = '[{"save_START_X_POS":"0"}]'
+   select @POST_STR = '[{RebootNow}]'
+   --select @action = null
+end
+
+--*******************************************************************************
+-- 4 - Перезапуск рекламы
+-- execute TabloMk @action = 4, @internalCallFlag = 1
+--*******************************************************************************
+if @Action = 4 begin
+
+      declare TabloCursor Cursor for
+      select TabloIP, TabloCarNumber, camId = Cameras.Id, TabloTimeZone = IsNull(TabloTimeZone,0)
+      from Cameras
+      join parks on Cameras.ParkId = parks.Id
+      where 1=1 --IsNull(TabloTimeZone,0)<>0
+         and IsNull(TabloIP,'')>''
+         and isnull(Cameras.tabloErrorCount,0) < 2
+         --and Cameras.ParkId in (40, 41, 43, 35, 17)
+         and isnull(parks.RebootTabloByNZFlag, 0) = 1
+         --and Cameras.id = 253 --ВРЕМЕННО для Юпитера
+      open TabloCursor
+      fetch next from TabloCursor into @TabloIP, @TabloCarNumber, @camId, @TabloTimeZone
+      while @@FETCH_STATUS = 0 begin
+         if isnull(@TabloCarNumber, '') = '' begin
+            --exec tabloMk @action = 2, @TabloIP = @TabloIP, @internalCallFlag = 1
+            --exec tabloMk @action = 3, @CamId = @camId, @internalCallFlag = 1
+            exec tabloMk @action = 14, @CamId = @camId, @TabloIP = @TabloIP, @internalCallFlag = 1
+         end
+         fetch next from TabloCursor into @TabloIP, @TabloCarNumber, @camId, @TabloTimeZone
+      end
+      close TabloCursor
+      deallocate TabloCursor
+   RETURN
+end 
+
+--*******************************************************************************
+-- 14 - Реклама
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 14
+--*******************************************************************************
+if @Action = 14 begin
+   --select @text1 = 'ParkingMaestro.ru' + '        '
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   
+   if @CamId is null and isnull(@TabloIP, '') <> '' begin
+      select top 1 @CamId = cameras.id
+      from cameras
+      where TabloIP = @TabloIP
+      order by cameras.id
+   end
+
+   if @CamId is not null begin
+      select --@text1 = isnull(case when ltrim(rtrim(parks.PromoTabloText)) = '' then NULL else parks.PromoTabloText  end, 'ParkingMaestro.ru') + '        '
+               @text1 = coalesce(iif(ltrim(rtrim(cameras.PromoTabloText)) = '', NULL, ltrim(rtrim(cameras.PromoTabloText)))
+                              , iif(ltrim(rtrim(parks.PromoTabloText)) = '', NULL, ltrim(rtrim(parks.PromoTabloText)))
+                              ,'ParkingMaestro.ru') + '        '
+      from cameras 
+      join parks on parks.id = cameras.ParkId
+      where cameras.id = @CamId
+   end
+   else
+      select @text1 = 'ParkingMaestro.ru' + '        '   
+
+   if @tabloBoldFlag = 1 begin
+      if len(@text1)>=30
+         exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 1, @moveSpeed = 7 , @moveTo = -800 
+      else
+         exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 1, @moveSpeed = 5
+   end
+   else
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 7, @Text = @text1 , @Color = 1   
+   
+   if @TimeDebug = 1 begin
+      insert into Debug(StepName, CurDate, Msg, LoginId)
+      select 'Tablo', getdate(), 'Реклама CamId = '+convert(varchar, isnull(@CamId, 0)), dbo.Iam()
+   end
+end
+
+--*******************************************************************************
+-- 15 - Счасливого пути
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 15
+--*******************************************************************************
+if @Action = 15 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr, IsNull(@text1, 'Счастливого пути'))
+   
+   select @text1 = @text1 + '        '
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)      
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 7, @moveSpeed = 5, @moveTo = -400      
+   end
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 7
+   end
+   
+   if @TimeDebug = 1 begin
+      insert into Debug(StepName, CurDate, Msg, LoginId)
+      select 'Tablo', getdate(), 'Счасливого пути '+@CarNumber + ' CamId = '+convert(varchar, isnull(@CamId, 0)), dbo.Iam()
+   end
+end
+
+--*******************************************************************************
+-- 16 - Нет доступа. Проверьте и протрите номер. Обратитесь в УК  (Вьезд)
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 16
+--*******************************************************************************
+if @Action = 16 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'A221ME54')
+   select @text1 = isnull(@TextStr, iif(@MovsViaDispatcherFlag = 1, 'Проезд через диспетчера', 'Нет доступа. Протрите номер / подъезжайте медленно' )) + '        '
+      
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)      
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -600, @moveStep = 1, @moveSpeed = 7   
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -400, @moveStep = 1, @moveSpeed = 5
+   end
+end
+
+--*******************************************************************************
+-- 17 - Протрите номер
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 17
+--*******************************************************************************
+if @Action = 17 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr, 'Протрите номер') + '        '
+   
+   execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+   execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -200, @moveStep = 1, @moveSpeed = 3  
+end
+
+--*******************************************************************************
+-- 18 - Добро пожаловать
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 18
+--*******************************************************************************
+if @Action = 18 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   
+   if @TextStr is null begin
+      select @text1 = isnull(@text1, case when isnull(parks.VoteFlag, 0) = 1 then 
+                           case when isnull(CarsXParks.VoteFlag, 0) = 1 then 'Спасибо! Ваш голос учтен!'
+                                 else isnull(parks.VoteTabloText, parks.WelcomeTabloText)
+                           end
+                      else parks.WelcomeTabloText end) 
+      from cameras 
+      join parks on parks.id = cameras.ParkId
+      left join CarsXParks on CarsXParks.parkId = parks.id
+                           and CarsXParks.carNumber = @CarNumber
+      where cameras.id = @CamId
+
+      select @text1 = case when ltrim(rtrim(@text1)) = '' then 'Добро пожаловать!' else IsNull(@text1, 'Добро пожаловать!') end
+   end
+   else
+      select @Text1 = @TextStr
+   if len(@text1)>=20 begin
+      select @moveTo = -350, @moveStep = 2, @moveSpeed = 3
+   end
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1 + '        ')      
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 7, @moveTo = @moveTo, @moveSpeed = 5, @moveStep = @moveStep
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 7, @moveTo = @moveTo, @moveSpeed = @moveSpeed, @moveStep = @moveStep
+   end
+
+   if @TimeDebug = 1 begin
+      insert into Debug(StepName, CurDate, Msg, LoginId)
+      select 'Tablo', getdate(), 'Добро пожаловать '+@CarNumber + ' CamId = '+convert(varchar, isnull(@CamId, 0)), dbo.Iam()
+   end
+end
+
+--*******************************************************************************
+-- 19 - Платная парковка
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 19
+--*******************************************************************************
+if @Action = 19 begin
+   if @TimeDebug = 1 begin
+      insert into Debug(StepName, CurDate, Msg, LoginId)
+      select 'TabloMk_Action19', getdate(), 'Начало обработки Action=19 для CamId='+convert(varchar, @CamId)+', CarNumber='+isnull(@CarNumber, 'NULL'), dbo.Iam()
+   end
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+
+   --select @text1 = isnull(@TextStr, 'Платная парковка' + case when @Text2 is not null then  ' ' + @Text2 + ' руб в час. ' else '. ' end 
+   --      + case when @Text1 is not null then @Text1 else '' end)
+   select @text1 = isnull(@TextStr, 
+         case when @Text2 is not null then @Text2 else '' end 
+         + case when @Text1 is not null then @Text1 else '' end)
+
+   --select @text1 = @text1 + '        '
+   if @text1 = ''
+      select @text1 = 'Платная парковка'   
+
+   if @tabloBoldFlag = 1 begin
+      --select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)   
+      if @CalcSaldoOnEnterFlag = 1
+      begin
+         select @text1 = isnull(@TextStr, @CarNumber + ' ' + 'Оплачено' + '        ')
+         exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 7, @moveSpeed = 7 , @moveTo = -800
+      end
+      else begin
+         select @text1 = isnull(@TextStr, isnull(@text1, 'Платная парковка') + ' ' + @CarNumber + '        ')   
+         exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 6, @moveSpeed = 7 , @moveTo = -800     
+      end
+   end   
+   else begin
+      select @text1 = @text1 + '        '
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 6, @moveTo = -200
+   end
+end
+
+--*******************************************************************************
+-- 20 - Оплатите на ParkingMaestro.ru
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 20
+--*******************************************************************************
+if @Action = 20 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   if @TextStr is null 
+      select @text1 = 'Долг: ' + cast(isnull(@Text1, 0) as varchar) + ' Оплатите на ParkingMaestro.ru'
+   else
+      select @text1 = @TextStr
+   
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -500, @moveStep = 1, @moveSpeed = 6     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -400, @moveStep = 1, @moveSpeed = 5
+   end
+end
+
+--*******************************************************************************
+-- 21 - Оплатите по QR коду
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 21
+--*******************************************************************************
+if @Action = 21 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+
+   if @Text2 is not null
+      select @carDolg = replace(@Text2, ',', ';')
+   
+   if @TextStr is null 
+      select @text1 = iif(@Text3 is not null, @Text3, '') + 'Оплатите: ' + cast(isnull(@Text1, 0) as varchar) + 'Р. ' 
+         + iif(@parkomatTypeId = 2
+               , iif(isnull(@carDolg, '') <> '', 'Долг: ' + isnull(@carDolg, ''), '') + ' Терминал слева от машины'
+               , 'по QR коду. ' + iif(isnull(@carDolg, '') <> '', 'Долг: ' + isnull(@carDolg, ''), '')
+               )
+         + iif(isnull(@SupportPhone, '') <> '', ' Поддержка ' + @SupportPhone +'   ', '' )
+   else
+      select @text1 = @TextStr
+   
+   select @text1 = @text1 + '        '
+
+   if @CalcSaldoOnEnterFlag = 1 
+      and exists(select 1 
+                 from Cars 
+                 join CarsXParks on Cars.CarNumber =  CarsXParks.carNumber
+                                 and Cars.CorpId = CarsXParks.corpId
+                                 and CarsXParks.parkId = @parkId
+                 where Cars.CarNumber = @CarNumber 
+                     and Cars.Enabled = 0)
+   begin
+      set @ArchCar = 'Автомобиль в архиве. '
+   end
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @ArchCar + @text1)    
+      --exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -500, @moveStep = 1, @moveSpeed = 6     
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -900, @moveStep = 1, @moveSpeed = 7
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -400, @moveStep = 1, @moveSpeed = 5
+   end   
+end
+
+--*******************************************************************************
+-- 22 - Количество свободных мест
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 22
+--*******************************************************************************
+if @Action = 22 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   execute MainMk @action = 'CalculateFreePlaces'
+   
+   select @Text1 = case when freePlaces < 0 then 0 else freePlaces end
+   from cameras 
+   join parks on parks.id = cameras.ParkId
+   where cameras.id = @CamId
+   
+   if isnull(@Text1, '0') = '0' begin
+		select @color = 5
+		select @text1 = isnull(@TextStr, 'Нет свободных мест')
+   end
+   else begin
+		select @color = 1
+		select @text1 = isnull(@TextStr, 'Свободно: ' + cast(isnull(@Text1, 0) as varchar))
+   end
+
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, 'ParkingMaestro.ru ' + @text1)      
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = @color, @moveSpeed = 5, @moveTo = -300     
+   end   
+   else begin
+	   execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = 'ParkingMaestro.ru', @fontSize = 7, @PosX1 = 0
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = @color
+   end 
+
+end
+
+--*******************************************************************************
+-- 23 - Нет свободных мест
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 23
+--*******************************************************************************
+if @Action = 23 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr, IsNull(@text1, 'Нет свободных мест'))
+   
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)      
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -400, @moveStep = 2, @moveSpeed = 5     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @color = 5, @moveTo = -200, @moveStep = 2, @moveSpeed = 2
+   end 
+end
+
+--*******************************************************************************
+-- 24 - Осталось бесплатных въездов, Оплатите на ParkingMaestro.ru
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 24
+--*******************************************************************************
+if @Action = 24 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr, 'Долг: ' + cast(isnull(@Text1, 0) as varchar) + 'руб. Осталось въездов: ' + cast(isnull(@Text2, 0) as varchar) + ' ')
+   
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)      
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 6, @moveTo = -750, @moveStep = 1, @moveSpeed = 5     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber 
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 6, @moveTo = -450, @moveStep = 1, @moveSpeed = 5
+   end
+end
+
+--*******************************************************************************
+-- 25 - Не сталось бесплатных въездов, Оплатите на ParkingMaestro.ru
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 25
+--*******************************************************************************
+if @Action = 25 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr,'Долг: ' + cast(isnull(@Text1, 0) as varchar) + 'руб. Оплатите на ParkingMaestro.ru')
+   
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)      
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -750, @moveStep = 1, @moveSpeed = 8     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -390, @moveStep = 2, @moveSpeed = 8
+   end
+end
+
+--*******************************************************************************
+-- 26 - Выезжает машина. Освободите проезд
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 26
+--*******************************************************************************
+if @Action = 26 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr, IsNull(@text1, 'Освободите проезд'))
+   
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)      
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -450, @moveStep = 4, @moveSpeed = 6     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -250, @moveStep = 4, @moveSpeed = 4
+   end
+end
+
+--*******************************************************************************
+-- 27 - Заезд не найден. Обратитесь в охрану
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 27
+--*******************************************************************************
+if @Action = 27 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr, IsNull(@text1, 'Заезд не найден. Обратитесь в охрану'))
+   
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)      
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -450, @moveStep = 2, @moveSpeed = 6     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+	   execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -350, @moveStep = 2, @moveSpeed = 5
+   end
+end
+
+--*******************************************************************************
+-- 28 - Распознавание номера
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 28
+--*******************************************************************************
+if @Action = 28 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   
+   if @tabloBoldFlag = 1 begin
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = 'Распознавание номера  ', @Color = 1, @moveTo = -450, @moveStep = 2, @moveSpeed = 4     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = 'ParkingMaestro.ru', @Color = 6, @PosX1 = 0, @PosY1 = 0
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = 'Распознавание номера', @Color = 1, @moveSpeed = 3
+   end
+end
+
+--*******************************************************************************
+-- 29 - Включен антиугон
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 29
+--*******************************************************************************
+if @Action = 29 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+	select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr,'Включен антиугон')
+   
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -450, @moveStep = 2, @moveSpeed = 5     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -350, @moveStep = 2, @moveSpeed = 3
+   end
+end
+
+--*******************************************************************************
+-- 30 - техническое сообщение для модуля шлагбаум
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 30
+--*******************************************************************************
+if @Action = 30 begin
+	print 'просто запишем в камеры сообщение 30'
+end
+
+--*******************************************************************************
+-- 31 - Запрещен въезд одновременно более N авто. А000AA54, А001AA54 уже на парковке
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 31
+--*******************************************************************************
+if @Action = 31 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+	select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+
+   select @Text1 = LimitCars 
+   from cameras 
+   join parks on parks.id = cameras.ParkId
+   where cameras.id = @CamId
+
+   select @Text2 = isnull(dbo.group_concat_d(cars.CarNumber,' '), '')
+   from movs
+   join parks on parks.id = movs.ParkId
+   join cameras on parks.id = cameras.ParkId
+         and cameras.id = @CamId
+   join cars on cars.CarNumber=movs.CarNumber
+         and cars.CorpId = movs.CorpId
+         and isnull(cars.GuestFlag, 0) = 0 
+   where movs.DateEnd is null
+         and movs.ControlCamOut is null
+         and movs.MovTypeId is null
+         and movs.CarNumber <> @CarNumber
+         
+   select @text1 = isnull(@TextStr,'Запрещен въезд одновременно более ' + cast(isnull(@Text1, 0) as varchar) + ' авто. ' + cast(isnull(@Text2, 0) as varchar) + ' уже на парковке') + '        '
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -650, @moveStep = 2, @moveSpeed = 7     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -500, @moveStep = 2, @moveSpeed = 5
+   end
+end
+
+--*******************************************************************************
+-- 32 - Гостевой визит 3 часа бесплатно
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 32
+--*******************************************************************************
+if @Action = 32 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr, IsNull(@text1, 'Гостевой визит 3 часа бесплатно'))
+
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 6, @moveTo = -450, @moveStep = 2, @moveSpeed = 5     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 6, @moveTo = -200
+   end
+end
+
+--*******************************************************************************
+-- 33 - Номер и ParkingMaestro.ru
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 33
+--*******************************************************************************
+if @Action = 33 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr, IsNull(@text1, 'ParkingMaestro.ru'))
+   
+   execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+   execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 9, @text = @text1, @Color = 7
+   
+   --execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @text1, @Color = 6, @moveTo = -200
+end
+
+--*******************************************************************************
+-- 34 - Тест Соловьи
+-- execute TabloMk @TabloIP = '192.168.5.199', @action = 34, @CarNumber='A000AA999'
+--, @Text1='С 15 июня въезд по номерам авто. Добавьте их на  ParkingMaestro.ru. Авторизация по номеру телефона        '
+--,@internalCallFlag = 1
+--*******************************************************************************
+if @Action = 34 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   
+   select @moveTo = -550, @moveStep = 2, @moveSpeed = 10  
+   
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1 + '   ')
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 7, @moveTo = @moveTo, @moveStep = @moveStep, @moveSpeed = @moveSpeed     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 7, @moveTo = @moveTo, @moveSpeed = @moveSpeed, @moveStep = @moveStep
+   end
+   
+end
+--*******************************************************************************
+-- 35 - Машина в черном списке. Обратитесь в УК
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 35
+--*******************************************************************************
+if @Action = 35 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'A000AA00')
+   select @text1 = isnull(@TextStr,'Машина в черном списке. Обратитесь в УК')
+
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -500, @moveStep = 1, @moveSpeed = 5     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -400, @moveStep = 1, @moveSpeed = 3
+   end
+end
+
+--*******************************************************************************
+-- 36 - Запрет выезда. Обратитесь к диспетчеру
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 36
+--*******************************************************************************
+if @Action = 36 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+	select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr,'Запрет выезда. Обратитесь к диспетчеру')
+   
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -450, @moveStep = 2, @moveSpeed = 7     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -350, @moveStep = 2, @moveSpeed = 3
+   end
+end
+
+--*******************************************************************************
+-- 37 - Въезд закрыт до
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 37
+--*******************************************************************************
+if @Action = 37 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'A000AA00')
+   select @text1 = isnull(@TextStr,'Въезд закрыт')
+
+   select @text1 = @text1 + '            '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@CarNumber + ' ' + @TextStr, @CarNumber + ' ' + @text1)
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -450, @moveStep = 2, @moveSpeed = 4     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -400, @moveStep = 2, @moveSpeed = 3
+   end
+   --if @myTabloText = @text1
+   --   return
+end
+--*******************************************************************************
+-- 38 - Доступ только УК
+-- 39 - Доступ только грузовым
+-- 40 - Доступ только грузовым и УК
+-- 41 - Въезд закрыт по времени
+-- 45 - Проезд временно закрыт. Администрация
+-- 48 - Закрыто до
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 38
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 39
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 40
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 41
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 45
+--*******************************************************************************
+if @Action in (38, 39, 40, 41, 45, 48) begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'A000AA00')
+   select @text1 = case when @action = 38 then isnull(@TextStr,'Доступ только УК')
+                        when @action = 39 then isnull(@TextStr,'Доступ только грузовым')
+                        when @action = 40 then isnull(@TextStr,'Доступ только грузовым и УК')
+                        when @action = 41 then isnull(@TextStr,'Въезд закрыт по времени')
+                        --ВРЕМЕННО для Люксе отключили
+                        when @action = 45 then isnull(@TextStr, iif(@parkId = 22, 'Техподдержка приостановлена. Обращайтесь в УК', 'Проезд временно закрыт. Администрация'))
+                        when @action = 48 then isnull(@TextStr,'Закрыто до')
+                   end
+
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -500, @moveStep = 1, @moveSpeed = 5     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -400, @moveStep = 1, @moveSpeed = 3
+   end
+end
+
+--*******************************************************************************
+-- 42 - Автомобиль въехал или выехал менее 30 сек назад
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 36
+--*******************************************************************************
+if @Action = 42 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+	select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr,'Автомобиль въехал или выехал менее 30 сек назад')
+   
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -450, @moveStep = 2, @moveSpeed = 7     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -350, @moveStep = 2, @moveSpeed = 3
+   end
+end
+--*******************************************************************************
+-- 43 - Гостевой визит окончен. Запросите новый
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 43
+--*******************************************************************************
+if @Action = 43 begin
+	select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr,'Гостевой визит окончен. Запросите новый')
+   
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -450, @moveStep = 2, @moveSpeed = 7     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -350, @moveStep = 2, @moveSpeed = 3
+   end
+end
+
+--*******************************************************************************
+-- 44 - Произвольный статический текст
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 44, @text1 = ''
+--*******************************************************************************
+if @Action = 44 begin
+   exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @Text = @text1, @Color = 7     
+end
+
+--*******************************************************************************
+-- 46 - Протрите номер. Отъедьте. Подъедьте
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 46
+--*******************************************************************************
+if @Action = 46 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+	select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+
+   select @text1 = isnull(@TextStr,'Протрите номер. Отъедьте. Подъедьте')
+   
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -650, @moveStep = 2, @moveSpeed = 7     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -500, @moveStep = 2, @moveSpeed = 5
+   end
+end
+
+--*******************************************************************************
+-- 47 - Проезд через диспетчера
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 47
+--*******************************************************************************
+if @Action = 47 begin   
+	
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+
+   select @text1 = isnull(@TextStr,'Проезд через диспетчера')
+   
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -650, @moveStep = 2, @moveSpeed = 7     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -500, @moveStep = 2, @moveSpeed = 5
+   end
+
+    if @TimeDebug = 1 begin
+      insert into Debug(StepName, CurDate, Msg, LoginId)
+      select 'TabloMk_Action47', getdate(), 'Проезд через Диспетчера для CamId='+convert(varchar, @CamId)+', CarNumber='+isnull(@CarNumber, 'NULL'), dbo.Iam()
+   end
+
+end
+--*******************************************************************************
+-- 49 - На погашение долга
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 49
+--*******************************************************************************
+if @Action = 49 begin
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   
+   if @tabloBoldFlag = 1 begin      
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + isnull(@text1, 'На погашение долга') + '        ')   
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 6, @moveSpeed = 7 , @moveTo = -800      
+   end   
+   else begin
+      select @text1 = @text1 + '        '
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 6, @moveTo = -200
+   end
+end
+
+--*******************************************************************************
+-- 50 - Нет доступа. Проверьте и протрите номер (ВЫезд)
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 50
+--*******************************************************************************
+if @Action = 50 begin
+   
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr, 'Нет доступа. Протрите номер / подъезжайте медленно' ) + '        '
+      
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)      
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -600, @moveStep = 1, @moveSpeed = 7   
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -400, @moveStep = 1, @moveSpeed = 5
+   end
+end
+
+--*******************************************************************************
+-- 51 - Проезжайте
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 51
+--*******************************************************************************
+if @Action = 51 begin
+   --exec TabloMk @CamId = @CamId, @Action = 0, @TabloIP = @TabloIP, @internalCallFlag = 1
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr, IsNull(@text1, 'Проезжайте'))
+   
+   select @text1 = @text1 + '        '
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)      
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 7, @moveSpeed = 5, @moveTo = -400      
+   end
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 7
+   end
+end
+
+--*******************************************************************************
+-- 52 - Добавьте машину в личный кабинет
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 52
+--*******************************************************************************
+if @Action = 52 begin   
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+
+   select @text1 = isnull(@TextStr, IsNull(@text1, 'Добавьте машину в личный кабинет'))
+   
+   select @text1 = @text1 + '        '
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1) 
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 6, @moveSpeed = 7 , @moveTo = -800
+   end   
+   else begin
+      select @text1 = @text1 + '        '
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 6, @moveTo = -200
+   end
+end
+
+--*******************************************************************************
+-- 53 - Проезд закрыт
+-- 54 - Проезд октрыт
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 53
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 54
+--*******************************************************************************
+if @Action in (53, 54) begin  
+   
+   if @Action = 53 begin
+      select @text1 = isnull(@TextStr, IsNull(@text1, 'Проезд закрыт')), @color = 5
+   end
+
+   if @Action = 54 begin
+      select @text1 = isnull(@TextStr, IsNull(@text1, 'Проезд открыт')), @color = 7
+   end
+   
+   select @text1 = @text1 + '        '
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @text1) 
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = @color, @moveTo = -500, @moveStep = 1, @moveSpeed = 5
+   end   
+   else begin
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 7, @Text = @text1 , @Color = @color  
+   end
+end
+
+--*******************************************************************************
+-- 55 - Долг. Оплатите или нажмите кнопку
+-- execute TabloMk @TabloIP = '192.168.5.245', @action = 55
+--*******************************************************************************
+if @Action = 55 begin   
+   select @CarNumber = IsNull(@CarNumber, 'Номер авто')
+   select @text1 = isnull(@TextStr,'Долг: ' + cast(isnull(@Text1, 0) as varchar) + 'руб. Нажмите кнопку у ШБ')
+   
+   select @text1 = @text1 + '        '
+
+   if @tabloBoldFlag = 1 begin
+      select @text1 = isnull(@TextStr, @CarNumber + ' ' + @text1)      
+      exec TabloMkTemplates @POST_STR = @POST_STR out, @Action = 10, @Text = @text1, @Color = 5, @moveTo = -750, @moveStep = 1, @moveSpeed = 8     
+   end   
+   else begin
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 1, @text = @CarNumber
+      execute TabloMkTemplates @POST_STR = @POST_STR out, @Action = 8, @text = @text1, @Color = 5, @moveTo = -390, @moveStep = 2, @moveSpeed = 8
+   end
+end
+
+if isnull(@DinamicTextFlag, 0) = 1 and isnull(@myTabloText, '') = isnull(@text1, '') 
+   return
+
+
+select @DateCreate  = getdate()
+
+if isnull(@ip, '') != ''
+   select @NoNeedSendFlag = convert(bit, 0)
+
+if isnull(@ip, '') != '' and isnull(@tabloErrorCount, 0) < 2 and (db_name() != 'pmtest' or @UseTestServer = 1 /*or @IP = '192.168.5.199'*/) begin --21.01.2025 закоментил Щукин К.В. (нужно для тестирования табло на Тесте) --22.04.2025 - вернул обратно, нельзя с теста слать команды на основное табло
+	select @ApiUrl = 'http://'+@IP+':'+@PortNum+'/'
+
+   if isnull(@Action, 0) <> 0 
+   begin
+      --25.08.2026 Перед отправкой запроса, вычислим яркость
+      if IsNull(@HourMorning,0)>0 and Isnull(@HourEvening,0)>0 and IsNull(@ServerTimeZone,0)<>0  and IsNull(@TabloTimeZone,0)<>0 begin
+         if DatePart(hh, GetDate())+(@TabloTimeZone - @ServerTimeZone) between @HourMorning and @HourEvening-1
+            select @bright = 255
+         else
+            select @bright = 120
+      end
+   end
+
+   if isnull(@Action, 0) = 3 --Перезапуск табло
+      select @POST_STR = @POST_STR
+   else begin
+      if isnull(@Action, 0) = 30 begin
+	      select @POST_STR = '[{'+case when isnull(@Action, 0)<> 0 then '"cls":"1","bright":"'+Convert(VarChar,isnull(@bright, 255))+'",' else '' end +'"answer":"2"}]'
+         select @NoNeedSendFlag = convert(bit, 1)
+      end
+      else
+         select @POST_STR = '[{'+case when isnull(@Action, 0)<> 0 then '"cls":"1","bright":"'+Convert(VarChar,isnull(@bright, 255))+'",' else '' end +'"answer":"2",'+@POST_STR+'}]'
+   end	
+   
+
+	execute @rc = sp_OACreate 'WinHttp.WinHttpRequest.5.1', @Object output
+	execute @rc = sp_OAMethod @Object, 'SetTimeouts', NULL, 10000,10000,10000,10000
+	
+	execute @rc = sp_OAMethod @Object, 'open', NULL, 'GET', @ApiUrl, 'false'
+	execute @rc = sp_OAMethod @Object, 'setRequestHeader', NULL, 'Content-Type', 'application/utf-8'
+	execute @rc = sp_OAMethod @Object, 'setRequestHeader', NULL, 'Accept', 'application/json'
+	
+   execute @rc = sp_OAMethod @Object, 'setRequestHeader', NULL, 'Connection',   'close'
+
+   --print @ApiUrl
+   --print @POST_STR
+
+	-- Отправка.
+	execute @rc = sp_OAMethod @Object, 'send', NULL, @POST_STR
+
+/*
+   delete #text
+   Insert #text(Res)
+   exec @rc=sp_OAGetProperty @Object,'ResponseText'
+   select * from #text
+*/
+
+	if @action in (0, 1) or (@Action is null and @POST_STR is not null)
+		execute @rc = sp_OAMethod @Object, 'send', NULL, @POST_STR
+	
+	if @rc <> 0
+		raiserror('Error in sp_OAMethods', 16, 1);
+		
+	execute sp_OADestroy @Object
+
+   select @TabloRequest = @ApiUrl + @POST_STR, @DateSend = getdate()
+end
+
+if exists (select 1 from cameras where id = @CamId /*and cameras.CamBrandId = 2*/ and (cameras.TabloMsgId != 26) and (@Action is null or @Action in (14, 22, 26) /*or (@Action in (26) and isnull(TabloCarNumber, '') = '')*/)  
+   and isnull(TravelTime, 0) >0
+   and isnull(TabloCarNumber, '') <> '')
+	select @setTravelTime = 1
+
+if @CamId = 242
+   insert into Debug(StepName, CurDate, Msg)
+	   select 'TabloMk setTravelTime', getdate(), ' cameraId = ' + isnull(cast(@CamId as varchar), '') + ' TabloMsgId = ' + isnull(cast(cameras.TabloMsgId as varchar), '') + '@Action = ' + isnull(cast(isnull(@Action, 0) as varchar), '')
+      from cameras where id = @CamId
+
+if @internalCallFlag = 0 begin
+	update Cameras set 
+	TabloCarNumber = @CarNumber,
+	TabloMsgId = @action,
+	TabloMessageDate = case when @action is null then null else getdate() end,
+	TravelTimeDate =  case when @setTravelTime = 1 and LinkedTabloId is not null then getdate() else null end,
+   TabloMessageText = @text1
+	from Cameras
+	where Id = @CamId --or (TabloIP = @IP and TabloIP is not null)
+end
+
+--((598600.823)) --Сохраним историю табло
+   --if isnull(@action, 0) not in (0, 1, 14) begin
+      insert into TabloLog(TabloMsgId, TabloMsgText, TabloRequest, DateCreate, DateSend, NoNeedSendFlag, CameraId, CarNumber)
+      select TabloMsgId = @action
+         , TabloMsgText = case when @tabloBoldFlag = 1 then isnull(@text1, '') else  isnull(@CarNumber, '') + case when isnull(@CarNumber, '') <> '' then ' ' else '' end 
+                  + isnull(@text1, '') end + case when @action = 30 then 'Техническое сообщение (не отображаем на табло)' else '' end
+         , TabloRequest = isnull(@TabloRequest, '')
+         , DateCreate = @DateCreate
+         , DateSend = @DateSend
+         , NoNeedSendFlag = @NoNeedSendFlag
+         , CameraId = isnull(@CamId, 0)
+         , @CarNumber
+   --end
+
+end try
+begin catch
+	execute sp_OAGetErrorInfo @Object, @src out, @desc out
+	insert into Debug(StepName, CurDate, Msg)
+	select 'ошибка в TabloMk', getdate(), '@src = ' + isnull(@src, '') + ' @desc = ' + isnull(@desc, '') + ' cameraId = ' + isnull(cast(@CamId as varchar), '') + ' ip = ' + convert(varchar, @ip)
+	
+   --if isnull(@action, 0) not in (0, 1, 14) begin
+      insert into TabloLog(TabloMsgId, TabloMsgText, TabloRequest, DateCreate, DateSend, NoNeedSendFlag, CameraId, CarNumber)
+         select TabloMsgId = @action
+            , TabloMsgText = case when @tabloBoldFlag = 1 then isnull(@text1, '') else  isnull(@CarNumber, '') + case when isnull(@CarNumber, '') <> '' then ' ' else '' end
+                     + isnull(@text1, '') end + case when @action = 30 then 'Техническое сообщение (не отображаем на табло)' else '' end
+            , TabloRequest = isnull(@TabloRequest, '')
+            , DateCreate = @DateCreate
+            , DateSend = NULL
+            , NoNeedSendFlag = @NoNeedSendFlag
+            , CameraId = isnull(@CamId, 0)
+            , @CarNumber
+  -- end
+	update cameras set tabloErrorCount = isnull(tabloErrorCount, 0) + 1, tabloDateCheck = getdate() where id = @CamId
+
+   -- Журнал табло
+   if exists(select 1 from Cameras where Id = @CamId and tabloErrorCount = 1)
+      insert into EventsLog(RecId, ActionId, TableId, DateEvent, LoginId, Comment)
+      select @CamId, 1324, 1240, Getdate(), dbo.Iam(),  'Потеря связи с табло'
+
+	execute sp_OADestroy @Object
+end catch
+
+set nocount off
+

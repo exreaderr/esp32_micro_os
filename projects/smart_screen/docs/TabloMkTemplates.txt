@@ -1,0 +1,95 @@
+-- Server : hostora -- 
+
+USE [PM]
+GO
+
+ALTER procedure [dbo].[TabloMkTemplates]
+@Action int = 1,
+@Text VarChar(255)='',
+@PosX1 int=15,
+@PosY1 int=1,
+@PosX2 int=0,
+@PosY2 int=0,
+@Color int=1,
+@fontSize int = 7,
+@moveTo int = -200,
+@moveSpeed int = 2,
+@moveStep int = 2,
+@POST_STR VarChar (max) out
+AS
+set nocount on 
+
+if @POST_STR > ''
+	set @POST_STR = @POST_STR + ','
+
+--*******************************************************************************
+------------------ Заготовки текста ----------------------
+--*******************************************************************************
+-- 1 - Текст
+-- 2 - Линия
+-- 3 - Прямоугольник
+-- 4 - Закрашенный прямоугольник
+-- 5 - Окружнось
+-- 6 - Картинка из памяти
+-- 7 - Бегущая строка Большой шрифт
+-- 8 - Бегущая строка (вторая строчка)
+-- 9 - Текст для второй строки
+-- 10 - Большой шрифт для одной строки в бегущей строке
+-- 11 - Большой шрифт для одной строки
+
+-- 1 - Текст
+if @Action = 1
+	select @POST_STR += '"str":[@posX1, @posY1, @fontSize, @text, @color]'
+
+-- 2 - Линия
+if @Action = 2
+   select @POST_STR += '"line":[@posX1, @posY1, @posX2, @posY2, @color]'
+
+-- 3 - Прямоугольник
+if @Action = 3
+   select @POST_STR += '"box":[@posX1, @posY1, @posX2, @posY2, @color]'
+
+-- 4 - Закрашенный прямоугольник
+if @Action = 4
+   select @POST_STR += '"filledbox":[@posX1, @posY1, @posX2, @posY2, @color]'
+
+-- 5 - Окружнось
+if @Action = 5
+   select @POST_STR += '"circle":[@posX1, @posY1, @posX2, @posY2, @color]'
+
+-- 6 - Картинка из памяти
+if @Action = 6
+   select @POST_STR += '"pic":"@text"'
+
+-- 7 - Бегущая строка Большой шрифт
+if @Action = 7
+   select @POST_STR += '"strslide":[80, 5, 16, @text, @color, @moveTo, @moveStep, @moveSpeed, 0, 5, 200, 20]'
+
+-- 8 - Бегущая строка (вторая строчка)
+if @Action = 8
+   select @POST_STR += '"strslide":[80, 10, 7, @text, @color, @moveTo, @moveStep, @moveSpeed, 0, 10, 200, 20]'
+   --select @POST_STR += '"strslide":[80, 10, 7, @text, @color, -100, 2, 20, 0, 10, 200, 20]'
+
+-- 9 - Текст для второй строки
+if @Action = 9
+	select @POST_STR += '"str":[0, 10, @fontSize, @text, @color]'
+
+-- 10 - Большой шрифт для одной строки в бегущей строке--[{"bright":"255","cls":"1","answer":"2","strslide":[80,5,16,"ParkingMaestro.ru   ",1,-200,2,5,0,5,200,20]}]
+if @Action = 10
+   select @POST_STR += '"strslide":[80,5,16,@text,@color,@moveTo,@moveStep,@moveSpeed,0,5,200,20]'
+
+-- 11 - Большой шрифт для одной строки
+if @Action = 11
+   select @POST_STR += '"str":[0,5,16,@text,@color]'
+   
+select @POST_STR = replace(@POST_STR, '@posX1', cast(@PosX1 as varchar))
+select @POST_STR = replace(@POST_STR, '@posY1', cast(@posY1 as varchar))
+select @POST_STR = replace(@POST_STR, '@posX2', cast(@posX2 as varchar))
+select @POST_STR = replace(@POST_STR, '@posY2', cast(@posY2 as varchar))
+select @POST_STR = replace(@POST_STR, '@fontSize', cast(@fontSize as varchar))
+select @POST_STR = replace(@POST_STR, '@text', '"' + cast(@text as varchar(255)) + '"')
+select @POST_STR = replace(@POST_STR, '@color', cast(@color as varchar))
+
+select @POST_STR = replace(@POST_STR, '@moveTo', cast(@moveTo as varchar))
+select @POST_STR = replace(@POST_STR, '@moveSpeed', cast(@moveSpeed as varchar))
+select @POST_STR = replace(@POST_STR, '@moveStep', cast(@moveStep as varchar))
