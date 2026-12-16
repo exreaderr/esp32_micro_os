@@ -69,11 +69,14 @@ void SmartLockProfile::registerModules(Kernel& k) {
     // коллизии). До этой строки sl_ev::* недействительны.
     sl_ev::g_base = ResourceManager::getInstance().claimEventRange("smart_lock");
 
-    // «Память» -> «руки» -> «голова». Приоритеты в профильной зоне
-    // (ядро занимает 0–5): исполнитель раньше политики — init LockControl
-    // должен отработать до init SmartLockApp (тот читает джампер).
+    // 0.5.32: LockControl priority=1 намеренно. Сортировка стабильна, поэтому
+    // его init() идёт после ConfigService/AuthService (зарегистрированы ядром
+    // раньше), но ДО NetworkService priority=2. Только в этой точке GPIO35
+    // может запретить ETH.begin(). start() симметрично восстановит исходный
+    // net.enabled после init сети и до первого сохранения конфигурации.
+    k.registerModule(&LockControl::getInstance(), 1, 0);
+    // «Память» -> «голова»: CardStore по-прежнему предшествует SmartLockApp.
     k.registerModule(&CardStore::getInstance(),   8, 0);
-    k.registerModule(&LockControl::getInstance(), 8, 0);
     k.registerModule(&SmartLockApp::getInstance(), 9, 0);
     // 0.5.21: без этой регистрации init/start/tick ленты никогда не вызывались.
     k.registerModule(&SmartLockStatusLed::getInstance(), 9, 0);

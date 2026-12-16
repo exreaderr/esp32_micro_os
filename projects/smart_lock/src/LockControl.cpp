@@ -31,7 +31,20 @@ void LockControl::init() {
     _doorSince = _doorOpen ? millis() : 0;
     _localJumper = digitalRead(p.localModeJumper) == LOW;   // замкнут на GND
     if (_localJumper) {
-        log(LogLevel::Warning, "LOCAL MODE jumper set — строгий локальный режим");
+        // 0.5.32: LockControl теперь init() выполняет ДО NetworkService.
+        // Временно подменяем только RAM-значение: NetworkService::init()
+        // прочитает false и не вызовет ETH.begin(). В start() вернём true
+        // до первого ConfigService::tick(), поэтому сохранённая настройка
+        // пользователя не меняется и сеть восстановится после снятия
+        // джампера и обычной перезагрузки.
+        if (cfgGetBool("net.enabled", true)) {
+            _restoreNetEnabledAfterBoot = true;
+            if (!ConfigService::getInstance().setInternal("net.enabled", "false")) {
+                log(LogLevel::Error, "LOCAL MODE network override FAILED");
+            }
+        }
+        log(LogLevel::Warning,
+            "LOCAL MODE jumper set — network DISABLED for this boot");
     }
 
     _initialized = true;
@@ -40,7 +53,18 @@ void LockControl::init() {
         (unsigned long)cfgGetUInt("lock.cycle_count", 0));
 }
 
-void LockControl::start() { _started = true; }
+void LockControl::start() {
+    // Все init() уже завершены, а первый tick() ещё не выполнялся. Возврат
+    // исходного true не запускает Ethernet в этом цикле: NetworkService уже
+    // принял локальный режим, MQTT/HTTP ждут фактический isConnected().
+    if (_restoreNetEnabledAfterBoot) {
+        ConfigService::getInstance().setInternal("net.enabled", "true");
+        _restoreNetEnabledAfterBoot = false;
+        log(LogLevel::Info,
+            "LOCAL MODE: saved net.enabled restored; network stays disabled until reboot without jumper");
+    }
+    _started = true;
+}
 
 void LockControl::stop() {
     // Останов модуля (ребут/OTA) — реле в безопасное состояние

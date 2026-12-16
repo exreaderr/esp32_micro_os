@@ -3,9 +3,11 @@
 // ============================================================================
 #include "SmartLockStatusLed.h"
 #include "SmartLockEvents.h"
+#include "SmartLockApp.h"         // единая политика фактического запрета EXIT
 #include "LockControl.h"
 #include <services/ConfigService.h>
 #include <services/HealthMonitor.h>
+#include <core/EventBus.h>
 #include <core/ShTypes.h>
 #include <core/Events.h>          // ACCESS_EVENT_DENIED
 #include <cstring>                // strcmp
@@ -37,6 +39,9 @@ void SmartLockStatusLed::init() {
 
 void SmartLockStatusLed::start() {
     if (!_enabled || _strip == nullptr) return;
+    // 0.5.31: canHandleEvent сам по себе подписку не создаёт. Без этой строки
+    // полевой отказ EXIT озвучивался, но красная вспышка никогда не вооружалась.
+    EventBus::getInstance().subscribe(ACCESS_EVENT_DENIED, this);
     // Ритуал загрузки (как у шлюза): все синие до первой оценки.
     for (uint16_t i = 0; i < _strip->numPixels(); i++) {
         _strip->setPixelColor(i, colBlue());
@@ -45,6 +50,8 @@ void SmartLockStatusLed::start() {
 }
 
 void SmartLockStatusLed::stop() {
+    EventBus::getInstance().unsubscribeAll(this);
+    _deniedFlashUntilMs = 0;
     if (_strip == nullptr) return;
     _strip->clear();
     _strip->show();
@@ -63,11 +70,13 @@ void SmartLockStatusLed::tick() {
                                       : (_bootBlue ? colBlue() : colOff()));
     }
 
-    // --- LED1 «Кнопка выхода»: ограничение / запрет ---
+    // --- LED1 «Кнопка выхода»: фактический запрет ИМЕННО СЕЙЧАС ---
     if (n > 1) {
         uint32_t c = _bootBlue ? colBlue() : colOff();
-        if (cfgGetBool("lock.exit_restrict_active", false)) {
-            c = colYellow();   // ночное ограничение действует
+        // 0.5.31: не дублируем расписание и Fail-Safe. Тот же предикат, что
+        // разрешает физический EXIT: днём вне запрета жёлтый должен гаснуть.
+        if (!SmartLockApp::getInstance().isExitAllowedNow()) {
+            c = colYellow();
         }
         if (now < _deniedFlashUntilMs) {
             // красная вспышка: нажатие в запрете (мигаем 2 Гц)

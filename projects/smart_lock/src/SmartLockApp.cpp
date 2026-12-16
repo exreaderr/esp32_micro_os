@@ -6,6 +6,7 @@
 #include "SmartLockConfig.h"
 #include "SmartLockSoundPack.h"
 #include "SmartLockTracks.h"
+#include "SmartLockAudioPolicy.h"
 #include "CardStore.h"
 #include "LockControl.h"
 #include "SmartLockUi.h"
@@ -23,7 +24,11 @@
 #include <services/StorageService.h>   // персистентный кэш погоды
 #include <core/Events.h>
 #include <core/EventBus.h>
+#include <core/DriverRegistry.h>
+#include <drivers/DfPlayerDriver.h>   // только профильное усиление взлома 0.5.26
 #include <catalog/wiegand/WiegandDriver.h>   // 0.5.18: таймаут кадра из конфига
+#include <esp_ota_ops.h>   // 0.5.27: фактический VALID запущенного раздела
+#include <Update.h>        // U_SPIFFS: тип ручной OTA без изменения ядра
 
 // Хелпер HA-состояний: retained-публикация с учётом выключателя
 // mqtt.ha_discovery (единая точка политики «объявлять/молчать»).
@@ -31,6 +36,30 @@ namespace {
 void haPub(const char* suffix, const char* value) {
     if (!cfgGetBool("mqtt.ha_discovery", true)) return;
     MqttTransport::getInstance().publishStateSuffix(suffix, value, true);
+}
+
+// 0.5.30: как и bootloop-хранилище ядра, OTA-доказательство живёт в .noinit.
+// RTC_DATA_ATTR здесь не подходит: загрузчик заново инициализирует rtc.data
+// при soft-reset, поэтому поле обнулялось именно между OTA и SmartLockApp::start().
+// Magic обязателен: после power-on содержимое .noinit недостоверно.
+// Для ручной пары FW+FS доказанный FW success переживает только явно помеченную
+// FS-only перезагрузку. Ordinary reboot, standalone FS-only и rollback молчат.
+constexpr uint32_t OTA_VOICE_RTC_FW_MAGIC = 0x4C4F5441UL;   // "LOTA"
+constexpr uint32_t OTA_VOICE_RTC_FS_MAGIC = 0x4C4F4653UL;   // "LOFS"
+__attribute__((section(".noinit"))) uint32_t otaVoiceRtcMagic;
+__attribute__((section(".noinit"))) uint32_t otaVoicePreviousPartition;
+__attribute__((section(".noinit"))) uint32_t otaVoiceFirmwarePartition;
+
+uint32_t runningOtaPartitionAddress() {
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    return running ? (uint32_t)running->address : 0;
+}
+
+void markOtaVoiceTransfer(bool filesystemOnly) {
+    otaVoicePreviousPartition = runningOtaPartitionAddress();
+    if (!filesystemOnly) otaVoiceFirmwarePartition = 0;
+    otaVoiceRtcMagic = filesystemOnly ? OTA_VOICE_RTC_FS_MAGIC
+                                      : OTA_VOICE_RTC_FW_MAGIC;
 }
 }
 
@@ -91,6 +120,31 @@ void SmartLockApp::init() {
 }
 
 void SmartLockApp::start() {
+    const uint32_t runningPartition = runningOtaPartitionAddress();
+    sl_ota_voice::TransferMark transferMark = sl_ota_voice::TransferMark::None;
+    if (otaVoiceRtcMagic == OTA_VOICE_RTC_FW_MAGIC) {
+        transferMark = sl_ota_voice::TransferMark::Firmware;
+    } else if (otaVoiceRtcMagic == OTA_VOICE_RTC_FS_MAGIC) {
+        transferMark = sl_ota_voice::TransferMark::Filesystem;
+    }
+    const bool partitionChanged = sl_ota_voice::completedTransfer(
+        transferMark == sl_ota_voice::TransferMark::Firmware,
+        otaVoicePreviousPartition, runningPartition);
+    const sl_ota_voice::BootObservation boot = sl_ota_voice::observeBoot(
+        transferMark, otaVoicePreviousPartition, otaVoiceFirmwarePartition,
+        runningPartition);
+    otaVoiceRtcMagic = 0;              // одноразовое наблюдение этого boot
+    otaVoicePreviousPartition = 0;
+    otaVoiceFirmwarePartition = boot.carryPartition;
+    _otaVoice.armBoot(boot.successEvidence);
+    if (transferMark != sl_ota_voice::TransferMark::None) {
+        log(LogLevel::Info, "OTA voice boot marker: partition %s",
+            partitionChanged ? "changed" : "unchanged");
+    }
+    if (boot.successEvidence &&
+        transferMark == sl_ota_voice::TransferMark::Filesystem) {
+        log(LogLevel::Info, "OTA voice FS continuation: FW success preserved");
+    }
     EventBus& bus = EventBus::getInstance();
     // Входные факты
     bus.subscribe(DRV_EVENT_WIEGAND_CARD, this);
@@ -185,21 +239,33 @@ bool SmartLockApp::canHandleEvent(int32_t id) const {
 // ============================================================================
 void SmartLockApp::tick() {
     tickVoiceTimers();
+    tickForcedVolumeBoost();
+    tickOtaVoice();
 
-    // --- Тревога «дверь открыта долго» (строго 1 срабатывание) -------------
+    // --- Тревога «дверь открыта долго»: одно событие + голос каждые 60 с ---
     LockControl& lock = LockControl::getInstance();
-    if (lock.isDoorOpen() && !_doorAlarm) {
+    AudioService& audio = AudioService::getInstance();
+    const uint32_t now = millis();
+    if (lock.isDoorOpen() && !_doorAlarm && !_doorReminderSuppressed) {
         uint32_t limitMin = cfgGetUInt("lock.door_alarm_min", 1);   // 1–60
         uint32_t since = lock.doorOpenSinceMs();
-        if (since > 0 && millis() - since > limitMin * 60000UL) {
+        if (since > 0 && now - since > limitMin * 60000UL) {
             _doorAlarm = true;
             postEvent(sl_ev::doorAlarm(), nullptr);
             haPub("ha/alarm", "alarm");
-            // ADVERT-фраза: в белом списке тихого режима (критическая)
-            AudioService::getInstance().say("sl.door.timeout");
+            // Напоминание, не взлом: дневная/ночная громкость, без сирены.
+            audio.say("sl.door.timeout");
+            _lastDoorVoiceMs = now;
             log(LogLevel::Warning, "DOOR ALARM: open > %lu min",
                 (unsigned long)limitMin);
         }
+    }
+    if (_doorAlarm && lock.isDoorOpen() && !_forcedAlarm &&
+        !audio.isAlarmActive() && _lastDoorVoiceMs != 0 &&
+        sl_audio_policy::elapsed(now, _lastDoorVoiceMs,
+                                 sl_audio_policy::DOOR_REPEAT_MS)) {
+        audio.say("sl.door.timeout");
+        _lastDoorVoiceMs = now;   // даже offline: следующая попытка через 60 с
     }
 
     // --- Веб-чтение карты (авто-закрытие через 10 с, фикс монолита) --------
@@ -281,6 +347,50 @@ bool SmartLockApp::sayRateLimited(const char* phrase, uint8_t actionTrack,
     if (!sayFiltered(phrase, actionTrack)) return false;
     lastMs = now;
     return true;
+}
+
+// ============================================================================
+// OTA-ОЗВУЧКА: событие + наблюдение фактического состояния, одна точка вывода
+// ============================================================================
+void SmartLockApp::playOtaCue(sl_ota_voice::Cue cue, const char* origin) {
+    if (cue == sl_ota_voice::Cue::None) return;
+    const bool start = (cue == sl_ota_voice::Cue::Start);
+    if (!start) otaVoiceFirmwarePartition = 0;   // success не переносится повторно
+    const char* phrase = start ? "sl.ota.start" : "sl.ota.success";
+    const bool accepted = AudioService::getInstance().say(phrase);
+    log(LogLevel::Info, "OTA voice %s (%s): %s",
+        start ? "start" : "success", origin ? origin : "unknown",
+        accepted ? "accepted" : "suppressed_or_unavailable");
+}
+
+void SmartLockApp::tickOtaVoice() {
+    UpdateService& ota = UpdateService::getInstance();
+    const bool downloadActive = ota.downloadActive();
+    const sl_ota_voice::Cue transferCue = _otaVoice.transfer(
+        ota.uploadActive() || downloadActive);
+    // У server download нет START-события: это единая FW+FS передача с одной
+    // перезагрузкой. Тип ручного upload задаёт только OTA_EVENT_STARTED.
+    if (transferCue == sl_ota_voice::Cue::Start && downloadActive) {
+        markOtaVoiceTransfer(false);
+    }
+    playOtaCue(transferCue, "state");
+    if (!_otaVoice.validationWatch()) return;
+
+    const bool pending = ota.isPendingValidation();
+    bool valid = false;
+    if (!pending) {
+        const esp_partition_t* running = esp_ota_get_running_partition();
+        esp_ota_img_states_t state;
+        valid = running != nullptr &&
+            esp_ota_get_state_partition(running, &state) == ESP_OK &&
+            state == ESP_OTA_IMG_VALID;
+    }
+    playOtaCue(_otaVoice.validation(pending, valid, millis()), "partition");
+    if (!pending && !valid && !_otaVoice.validationWatch()) {
+        otaVoiceFirmwarePartition = 0;
+        log(LogLevel::Warning,
+            "OTA validation ended without VALID partition; success stays silent");
+    }
 }
 
 // ============================================================================
@@ -400,17 +510,26 @@ void SmartLockApp::onEvent(int32_t eventId, const ShEventData* data) {
         return;
     }
     if (eventId == OTA_EVENT_STARTED) {
-        AudioService::getInstance().say("sl.ota.start");   return;
+        const bool filesystemOnly = data != nullptr && data->code == U_SPIFFS;
+        markOtaVoiceTransfer(filesystemOnly);
+        playOtaCue(_otaVoice.started(), "event");
+        return;
     }
     if (eventId == OTA_EVENT_SUCCESS) {
         // Web-upload: code=размер записанного образа, через 1,5 с reboot —
         // длинная фраза может оборваться. code=0 — post-boot validation,
         // только этот подтверждённый успех и озвучиваем.
         if (data != nullptr && data->code > 0) return;
-        AudioService::getInstance().say("sl.ota.success"); return;
+        playOtaCue(_otaVoice.postBootSuccess(), "event");
+        return;
     }
     if (eventId == OTA_EVENT_FAILED) {
-        AudioService::getInstance().say("sl.ota.failed");  return;
+        _otaVoice.failed();
+        otaVoiceRtcMagic = 0;
+        otaVoicePreviousPartition = 0;
+        otaVoiceFirmwarePartition = 0;
+        AudioService::getInstance().say("sl.ota.failed");
+        return;
     }
 
     // --- Профильные системные уведомления -------------------------------------
@@ -568,16 +687,82 @@ void SmartLockApp::handleExitButton() {
     // ACCESS_EVENT_UNLOCKED (от LockControl) / ACCESS_EVENT_DENIED.
     if (allowed) {
         LockControl::getInstance().openPulse(SlOpenSource::BUTTON, "EXIT_BTN");
-        sayFiltered("sl.exit.granted", sl_track::EXIT_GRANTED);
+        AudioService& audio = AudioService::getInstance();
+        if (isNightHours()) {
+            if (sl_audio_policy::nightAccessAllowed(
+                    cfgGetBool("lock.quiet_mode", false), _forcedAlarm,
+                    audio.isAlarmActive())) {
+                audio.sayRaw(sl_track::FOLDER_ACTION, sl_track::EXIT_GRANTED,
+                             sl_audio_policy::NIGHT_ACCESS_PRIORITY);
+            }
+        } else {
+            sayFiltered("sl.exit.granted", sl_track::EXIT_GRANTED);
+        }
     } else {
         denyAccess("EXIT_BTN", SlDenyReason::SCHEDULE_BLOCK, "sl.exit.schedule");
     }
 }
 
 // ============================================================================
-// ДВЕРЬ
+// ДВЕРЬ / ПРОФИЛЬНАЯ ГРОМКОСТЬ ВЗЛОМА 0.5.26
 // ============================================================================
+bool SmartLockApp::isNightHours() const {
+    char start[CFG_VALUE_LEN], end[CFG_VALUE_LEN];
+    cfgGetStr("audio.quiet_start", start, sizeof(start), "");
+    cfgGetStr("audio.quiet_end", end, sizeof(end), "");
+    return start[0] != '\0' && end[0] != '\0' &&
+        TimeService::getInstance().isTimeInInterval(start, end);
+}
+
+uint8_t SmartLockApp::scheduledAudioVolume() const {
+    const bool night = isNightHours();
+    uint8_t volume = (uint8_t)cfgGetUInt(
+        night ? "audio.volume_night" : "audio.volume", night ? 10 : 18);
+    return volume > 30 ? 30 : volume;
+}
+
+void SmartLockApp::startForcedVolumeBoost() {
+    auto* df = DriverRegistry::getInstance().findAs<DfPlayerDriver>("dfplayer");
+    const uint32_t now = millis();
+    _forcedVolumeBoost = true;
+    _forcedBoostStartMs = now;
+    _forcedBoostLastAssertMs = now;
+    if (df && df->isConfigured()) {
+        df->setVolume(sl_audio_policy::FORCED_BOOST_VOLUME);
+    }
+}
+
+void SmartLockApp::tickForcedVolumeBoost() {
+    if (!_forcedVolumeBoost) return;
+    const uint32_t now = millis();
+    if (sl_audio_policy::elapsed(now, _forcedBoostStartMs,
+                                 sl_audio_policy::FORCED_BOOST_MS)) {
+        stopForcedVolumeBoost();
+        return;
+    }
+    // AudioService продолжает штатный applyVolume(). Редкое переутверждение
+    // не даёт смене день/ночь или настроек досрочно снять усиление взлома.
+    if (sl_audio_policy::elapsed(now, _forcedBoostLastAssertMs,
+                                 sl_audio_policy::FORCED_BOOST_REASSERT_MS)) {
+        _forcedBoostLastAssertMs = now;
+        auto* df = DriverRegistry::getInstance().findAs<DfPlayerDriver>(
+            "dfplayer");
+        if (df && df->isConfigured()) {
+            df->setVolume(sl_audio_policy::FORCED_BOOST_VOLUME);
+        }
+    }
+}
+
+void SmartLockApp::stopForcedVolumeBoost() {
+    if (!_forcedVolumeBoost) return;
+    _forcedVolumeBoost = false;
+    auto* df = DriverRegistry::getInstance().findAs<DfPlayerDriver>("dfplayer");
+    if (df && df->isConfigured()) df->setVolume(scheduledAudioVolume());
+}
+
 void SmartLockApp::handleDoorOpen() {
+    // Новый цикл открытия снова разрешает дверное напоминание после ПАЗ.
+    _doorReminderSuppressed = false;
     // Взлом: дверь открылась, а разблокировки не было (окно = импульс +
     // запас на физику 3 с). TRIGGER-удержание — легальное открытое состояние.
     uint32_t openMs = cfgGetUInt("lock.open_ms", 3000);
@@ -586,13 +771,17 @@ void SmartLockApp::handleDoorOpen() {
         _forcedAlarm = true;
         postEvent(sl_ev::forcedEntry(), nullptr);
         AudioService& audio = AudioService::getInstance();
-        audio.say("sl.alarm.forced");      // ADVERT, Alarm — прерывает всё
-        audio.alarmOn("sys.alarm");        // зацикленная сирена ПАЗ
+        audio.say("sl.alarm.forced");      // /03/012: выше дверного напоминания
+        audio.alarmOn("sys.alarm");        // зацикленная сирена после голоса
+        // После постановки: возможный первичный applyVolume() уже выполнен.
+        startForcedVolumeBoost();          // 30 на 90 с, без stop/play
         log(LogLevel::Critical, "FORCED ENTRY ALARM");
     }
 }
 
 void SmartLockApp::handleDoorClosed() {
+    _lastDoorVoiceMs = 0;   // закрытие сразу отменяет серию напоминаний
+    _doorReminderSuppressed = false;
     if (_doorAlarm) {
         _doorAlarm = false;
         postEvent(sl_ev::doorAlarmOff(), nullptr);
@@ -600,6 +789,7 @@ void SmartLockApp::handleDoorClosed() {
     if (_forcedAlarm) {
         _forcedAlarm = false;
         AudioService::getInstance().alarmOff();
+        stopForcedVolumeBoost();   // 90 с не задерживают штатное снятие
         log(LogLevel::Info, "forced alarm cleared (door closed)");
     }
 }
@@ -625,8 +815,23 @@ void SmartLockApp::grantAccess(const char* card, const SlUser* user) {
 
 void SmartLockApp::denyAccess(const char* card, SlDenyReason reason,
                               const char* phrase) {
-    // Отказ — вердикт безопасности: звучит даже в тихом режиме
-    AudioService::getInstance().say(phrase);
+    AudioService& audio = AudioService::getInstance();
+    const bool nightExitSchedule = isNightHours() &&
+        reason == SlDenyReason::SCHEDULE_BLOCK &&
+        strcmp(card, "EXIT_BTN") == 0;
+    if (nightExitSchedule) {
+        // Единственный новый ночной отказ; отказы карт остаются молчаливыми.
+        if (sl_audio_policy::nightAccessAllowed(
+                cfgGetBool("lock.quiet_mode", false), _forcedAlarm,
+                audio.isAlarmActive())) {
+            audio.sayRaw(sl_track::FOLDER_ACTION,
+                         sl_track::EXIT_SCHEDULE_BLOCKED,
+                         sl_audio_policy::NIGHT_ACCESS_PRIORITY);
+        }
+    } else {
+        // Дневное поведение и все прочие вердикты не меняются.
+        audio.say(phrase);
+    }
 
     ShEventData d; d.clear();
     d.code = (int32_t)reason;
@@ -649,15 +854,41 @@ bool SmartLockApp::sayFiltered(const char* phrase, uint8_t actionTrack) {
 
 void SmartLockApp::playGreeting(const SlUser* user) {
     AudioService& audio = AudioService::getInstance();
+    const bool manualQuiet = cfgGetBool("lock.quiet_mode", false);
 
-    // Тихий режим: только вердикт (монолит: quiet → TRACK_ACCESS_GRANTED)
-    if (cfgGetBool("lock.quiet_mode", false) || !user || user->track == 0) {
+    // 0.5.28: ночью озвучивается только разрешённый физический доступ.
+    // Прямые адреса сохраняют принятый greeting-first, а приоритет 3 служит
+    // исключительно транспортом через quiet hours: LOOP и усиления нет.
+    if (isNightHours()) {
+        // ACCEPT/TRIGGER — сервисные режимы, ночью их озвучка не разрешается.
+        if (_mode != LockMode::NORMAL) return;
+        if (!sl_audio_policy::nightAccessAllowed(
+                manualQuiet, _forcedAlarm, audio.isAlarmActive())) return;
+        if (user && user->track != 0) {
+            struct tm t;
+            uint8_t hour = 12;
+            if (TimeService::getInstance().getLocalTime(t)) {
+                hour = (uint8_t)t.tm_hour;
+            }
+            const uint8_t g = sl_track::timeOfDayTrack(hour);   // 1..4
+            audio.sayRaw(sl_track::FOLDER_TIME, g,
+                         sl_audio_policy::NIGHT_ACCESS_PRIORITY);
+            audio.sayRaw(sl_track::FOLDER_NAMES, user->track,
+                         sl_audio_policy::NIGHT_ACCESS_PRIORITY);
+        }
+        audio.sayRaw(sl_track::FOLDER_ACTION, sl_track::ACCESS_GRANTED,
+                     sl_audio_policy::NIGHT_ACCESS_PRIORITY);
+        return;
+    }
+
+    // Дневной тихий режим: только вердикт (монолит: quiet → ACCESS_GRANTED).
+    if (manualQuiet || !user || user->track == 0) {
         audio.say("sl.access.granted");
         return;
     }
-    // 0.5.24: принятый greeting-first — приветствие → обращение → вердикт.
-    // Паузу клона специально не сокращаем; упреждающих команд нет. Файлы и
-    // ядерный AudioService не меняются.
+    // 0.5.25: принятый greeting-first — приветствие → обращение → вердикт.
+    // Все три элемента имеют Ambient: очередь сохраняет FIFO, без вытеснения
+    // третьей Normal-фразой. Паузу не сокращаем; ядро и файлы не меняются.
     struct tm t;
     uint8_t hour = 12;
     if (TimeService::getInstance().getLocalTime(t)) hour = (uint8_t)t.tm_hour;
@@ -716,7 +947,12 @@ void SmartLockApp::resetAlarms() {
     bool was = _forcedAlarm || _doorAlarm;
     _forcedAlarm = false;
     _doorAlarm   = false;
+    _lastDoorVoiceMs = 0;
+    // Открытая дверь не должна немедленно создать ту же тревогу заново.
+    // Серия возобновляется только после закрытия и нового открытия.
+    _doorReminderSuppressed = LockControl::getInstance().isDoorOpen();
     AudioService::getInstance().alarmOff();   // сирену — выкл, не ждём дверь
+    stopForcedVolumeBoost();                  // громкость — по день/ночь сразу
     if (was) log(LogLevel::Info, "PAZ flag reset by operator (web)");
 }
 

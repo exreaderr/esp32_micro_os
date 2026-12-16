@@ -15,6 +15,14 @@
 
 class SmartLockSoundPack : public ISoundPack {
 public:
+    // 0.5.26: дверное напоминание проходит тихие часы, но остаётся голосом,
+    // а не LOOP-сиреной. Взлом должен прерывать даже его: очередь ядра
+    // сравнивает uint8_t строго по величине, отдельного изменения ядра не нужно.
+    static constexpr uint8_t DOOR_WARNING_PRIORITY =
+        (uint8_t)SndPriority::Alarm;
+    static constexpr uint8_t FORCED_ENTRY_PRIORITY =
+        DOOR_WARNING_PRIORITY + 1;
+
     const char* packName() const override { return "smart_lock_ru_v2"; }
 
     const SoundPhrase* phrases(uint8_t& count) const override {
@@ -43,7 +51,9 @@ public:
             { "sl.db.error",       3, sl_track::DB_ERROR,     (uint8_t)P::Important, 0 },
 
             // --- Доступ ---------------------------------------------------------
-            { "sl.access.granted", 3, sl_track::ACCESS_GRANTED, (uint8_t)P::Normal, 0 },
+            // Вердикт разрешённого прохода — третий элемент greeting-first.
+            // Тот же Ambient, что у /01 и /02: FIFO без stop/preempt внутри цепочки.
+            { "sl.access.granted", 3, sl_track::ACCESS_GRANTED, (uint8_t)P::Ambient, 0 },
             { "sl.access.denied",  3, sl_track::ACCESS_DENIED,  (uint8_t)P::Normal, 0 },
             { "sl.blocked.admin",  3, sl_track::BLOCKED_BY_ADMIN, (uint8_t)P::Normal, 0 },
             { "sl.exit.schedule",  3, sl_track::EXIT_SCHEDULE_BLOCKED, (uint8_t)P::Normal, 0 },
@@ -72,14 +82,20 @@ public:
             { "sl.config.save_error", 3, sl_track::CONFIG_SAVE_ERROR, (uint8_t)P::Important, 0 },
             { "sl.storage.low",    3, sl_track::STORAGE_LOW, (uint8_t)P::Normal, 0 },
 
-            // --- Аварийные: папка /ADVERT (прервать и продолжить) ---------------
-            // folder=0: адресуется только трек (AudioService -> playAdvert).
-            { "sl.door.timeout",   0, sl_track::ADVERT_DOOR_TIMEOUT,
-              (uint8_t)P::Important, SND_FLAG_ADVERT },
-            { "sl.power.lost",     0, sl_track::ADVERT_POWER_LOST,
-              (uint8_t)P::Important, SND_FLAG_ADVERT },
-            { "sl.alarm.forced",   0, sl_track::ADVERT_ALARM_FORCED,
-              (uint8_t)P::Alarm,     SND_FLAG_ADVERT },
+            // --- Аварийные: надёжный playFolder на фактическом клоне ------------
+            // Полевой отказ 0.5.24: команда 0x13 из покоя не давала ни фразы,
+            // ни смены состояния драйвера. Играем принятые исходники из /03;
+            // /ADVERT на SD сохраняется, но профиль больше не зависит от 0x13.
+            // Дверь: Alarm только как транспортный приоритет против молчания
+            // тихих часов; громкость остаётся дневной/ночной, LOOP отсутствует.
+            { "sl.door.timeout",   3, sl_track::DOOR_TIMEOUT,
+              DOOR_WARNING_PRIORITY, 0 },
+            { "sl.power.lost",     3, sl_track::POWER_LOST,
+              (uint8_t)P::Important, 0 },
+            // Взлом строго выше дверного напоминания: preempt до голоса, затем
+            // обычная Alarm-LOOP сирена ждёт FINISHED голосовой фразы.
+            { "sl.alarm.forced",   3, sl_track::ALARM_FORCED,
+              FORCED_ENTRY_PRIORITY, 0 },
         };
         count = sizeof(TABLE) / sizeof(TABLE[0]);
         return TABLE;

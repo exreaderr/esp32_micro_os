@@ -1591,11 +1591,22 @@ async function loadVoiceMap(){
     if(r.ok) S.voiceMap=await r.json();
   }catch(e){ /* карта имён не обязательна */ }
 }
-// Автоподстановка трека по имени (voice_map.json монолита)
+// Автоподстановка трека по имени (voice_map.json монолита).
+// В редактировании ненулевой сохранённый или вручную изменённый трек не
+// перезаписывается; автоматика работает только для track=0/автозаполнения.
 document.addEventListener('input', function(e){
-  if(e.target && e.target.id==='addName' && S.voiceMap){
+  if(!e.target) return;
+  if(e.target.id==='addName' && S.voiceMap){
     var t=S.voiceMap[e.target.value.trim()];
     if(t!==undefined) $('addTrack').value=t;
+  }
+  if(e.target.id==='edTrack') e.target.dataset.manual='1';
+  if(e.target.id==='edName' && S.voiceMap){
+    var ed=$('edTrack');
+    if(ed && ed.dataset.manual!=='1'){
+      var et=S.voiceMap[e.target.value.trim()];
+      ed.value=et!==undefined?et:'';
+    }
   }
 });
 var TYPE_RU={ permanent:'Постоянный', temporary:'Временный', 'one-time':'Разовый', master:'Мастер-ключ' };
@@ -1811,13 +1822,19 @@ function drawChart(d, ch){
 }
 function editKey(id){
   var u=(S.keysById||{})[id]||{};
+  var mappedTrack='';
+  if(!(u.track>0) && S.voiceMap){
+    var mt=S.voiceMap[String(u.name||'').trim()];
+    if(mt!==undefined) mappedTrack=mt;
+  }
+  var initialTrack=u.track>0?u.track:mappedTrack;
   function dtLoc(ts){ var d=new Date(ts*1000); function p(n){ return String(n).padStart(2,'0'); }
     return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes()); }
   openConfirm('Изменить ключ '+id, 'Поля предзаполнены текущими значениями. Пустое поле — параметр не изменится.', '', null, true);
   $('cfInputWrap').classList.remove('hidden');
   $('cfInputWrap').innerHTML=
     '<label>Имя</label><input id="edName" value="'+esc(u.name||'')+'" placeholder="Без изменений">'+
-    '<label>Трек (1-99)</label><input id="edTrack" type="number" min="1" max="99" value="'+(u.track>0?u.track:'')+'" placeholder="Без изменений">'+
+    '<label>Трек (1-99)</label><input id="edTrack" type="number" min="1" max="99" value="'+initialTrack+'" data-manual="'+(u.track>0?'1':'0')+'" placeholder="Без изменений">'+
     '<label>Срок действия</label><input id="edExpiry" type="datetime-local" value="'+(u.expiry>0?dtLoc(u.expiry):'')+'">'+
     '<label>Новый ПИН (4-6 цифр)</label><input id="edPin" inputmode="numeric" maxlength="6" placeholder="'+(u.has_pin?'Задан (скрыт) — без изменений':'Не задан — без изменений')+'">'+
     '<div class="check-row" style="margin-top:6px"><input type="checkbox" id="edPinClear"><label for="edPinClear">Убрать web-доступ (сбросить ПИН)</label></div>';

@@ -30,7 +30,7 @@ public:
 
     // --- IModule ---------------------------------------------------------
     const char* getName() const override { return "LockControl"; }
-    const char* getVersion() const override { return "5.1.1"; }
+    const char* getVersion() const override { return "5.1.2"; }   // 0.5.32: GPIO35 реально блокирует сеть на загрузке
     ModuleId getModuleId() const override { return 0x1000; }   // профиль
 
     void init() override;
@@ -79,4 +79,7 @@ private:
     bool _btnStable = true;
 
     bool _localJumper = false;
+    // 0.5.32: вернуть сохранённое net.enabled=true в start(), после того как
+    // NetworkService::init() уже принял временный локальный режим.
+    bool _restoreNetEnabledAfterBoot = false;
 };

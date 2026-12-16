@@ -761,6 +761,9 @@ bool SmartLockUi::apiDbRestore(char* buf, size_t size, int& status) {
     bool ok = db.nvsRestoreNow();
     if (!ok) { status = 500;
         snprintf(buf, size, "{\"err\":\"nvs_empty/corrupt\"}"); return true; }
+    // Ручное восстановление не проходит через CardStore::load() и его событие
+    // dbIntegrityFail(): подтверждение успешной операции выдаём здесь.
+    AudioService::getInstance().say("sl.db.restored");
     snprintf(buf, size, "{\"ok\":1,\"mirror_u\":%lu,\"mirror_fw\":\"%s\"}",
              (unsigned long)mu, mfw);
     return true;

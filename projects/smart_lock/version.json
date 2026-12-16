@@ -1,10 +1,10 @@
 {
   "version": "5.9.9",
-  "fw_md5": "1e6b2efee49f856c76d122b04815fc7b",
-  "fs_md5": "8f36e6efb4f0eacd69723cbeef2789db",
+  "profile_version": "0.5.32",
   "changelog": "Periodic production build update",
+  "fw_md5": "9a51c91a5a00419c96ed9ad7efc6d949",
+  "fs_md5": "f3bb4bf88f3dfb43290f26a3493e957d",
   "fw_url": "firmware.bin",
   "fs_url": "littlefs.bin",
-  "host": "smart_lock",
-  "profile_version": "0.5.24"
+  "host": "smart_lock"
 }

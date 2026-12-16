@@ -7,10 +7,10 @@
 //
 //   LED0 «Замок»    — зелёный, пока реле открыто (импульс/TRIGGER-удержание);
 //                     погашен, когда замок заперт.
-//   LED1 «Кнопка»   — жёлтый постоянный, пока действует ночное ограничение
-//                     кнопки выхода (lock.exit_restrict_active);
-//                     красная вспышка 3 с при нажатии В ЗАПРЕТЕ
-//                     (sl_ev::exitButton, code=0).
+//   LED1 «Кнопка»   — жёлтый постоянный, только пока EXIT запрещён СЕЙЧАС
+//                     по единому SmartLockApp::isExitAllowedNow() (интервал +
+//                     Fail-Safe); красная вспышка 3 с при нажатии В ЗАПРЕТЕ
+//                     (ACCESS_EVENT_DENIED, payload="EXIT_BTN").
 //   LED2 «ПАЗ»      — худший статус проверок HealthMonitor:
 //                     зелёный = все Ok, жёлтый = есть Warning,
 //                     красный = есть Critical.
@@ -41,7 +41,7 @@ public:
 
     // --- IModule ---------------------------------------------------------
     const char* getName() const override { return "SlStatusLed"; }
-    const char* getVersion() const override { return "0.5.17"; }
+    const char* getVersion() const override { return "0.5.31"; }
     ModuleId getModuleId() const override { return 0x1003; }   // профиль
 
     void init() override;
