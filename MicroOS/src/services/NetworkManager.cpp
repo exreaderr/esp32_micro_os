@@ -194,12 +194,14 @@ void NetworkService::init() {
 
     applyNetConfig();   // статика при net.dhcp=false — ДО begin
 
-    // Инициализация Ethernet — по выбранной плате (5.3.0, A4):
+    // Инициализация Ethernet — по выбранной плате (5.3.0, A4; CR-P4-01-D):
     //   · WT32-ETH01 (RmiiLan8720), каноника монолита v2.5.0: PHY LAN8720,
     //     адрес 1, MDC=23, MDIO=18, power=GPIO16, такт 50 МГц — внешний
     //     генератор платы, вход GPIO0 (иначе — ETH_CLOCK_GPIO17_OUT);
     //   · ESP32-S3-POE-ETH (SpiW5500): у S3 нет внутреннего EMAC — внешний
-    //     MAC/PHY W5500 на SPI2_HOST, пины из BoardDesc (вики Waveshare).
+    //     MAC/PHY W5500 на SPI2_HOST, пины из BoardDesc (вики Waveshare);
+    //   · ESP32-P4-WIFI6-DEV-KIT (RmiiIp101): IP101, адрес/пины из BoardDesc,
+    //     внешний RMII clock. Сигнатура подтверждена DIAG_005 на core 3.3.12.
     bool ok = false;
     const platform::BoardDesc& bd = platform::board();
     if (bd.ethKind == platform::EthKind::SpiW5500) {
@@ -207,17 +209,29 @@ void NetworkService::init() {
                        bd.ethCs, bd.ethIrq, bd.ethRst,
                        (spi_host_device_t)bd.ethSpiHost,
                        bd.ethSck, bd.ethMiso, bd.ethMosi);
-    } else {
-#if CONFIG_ETH_USE_ESP32_EMAC
+    } else if (bd.ethKind == platform::EthKind::RmiiLan8720) {
+#if defined(CONFIG_IDF_TARGET_ESP32) && CONFIG_ETH_USE_ESP32_EMAC
+        // Прежний вызов WT32 сохранён без изменения параметров.
         ok = ETH.begin(ETH_PHY_LAN8720, /*phy_addr*/ 1,
                        /*mdc*/ 23, /*mdio*/ 18,
                        /*power*/ platform::ETH_PHY_POWER_PIN,
                        ETH_CLOCK_GPIO0_IN);
 #else
-        // RMII-плата на кристалле без EMAC (символы LAN8720 не существуют
-        // в этом таргете) — ошибка конфигурации boardId, громко в лог.
-        log(LogLevel::Error, "init: RMII board selected on non-EMAC target");
+        log(LogLevel::Error, "init: LAN8720 requires classic ESP32 with EMAC");
 #endif
+    } else if (bd.ethKind == platform::EthKind::RmiiIp101) {
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_ETH_USE_ESP32_EMAC
+        ok = ETH.begin(ETH_PHY_IP101, bd.ethPhyAddr,
+                       bd.ethMdc, bd.ethMdio, bd.ethRst,
+                       EMAC_CLK_EXT_IN);
+#else
+        log(LogLevel::Error, "init: IP101 requires ESP32-P4 with EMAC");
+#endif
+    } else {
+        // EthKind::None отсечён раньше отключением сети. Попадание сюда —
+        // неподдерживаемый дескриптор, а не повод подставлять WT32-пины.
+        log(LogLevel::Error, "init: unsupported Ethernet kind=%u",
+            (unsigned)bd.ethKind);
     }
 
     // Hostname — СТРОГО ПОСЛЕ begin (урок 5.0.x, найдено в исходниках ядра

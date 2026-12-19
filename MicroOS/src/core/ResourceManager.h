@@ -28,8 +28,15 @@
 #include <Arduino.h>
 #include "ShTypes.h"
 
-// Бюджеты таблиц (WT32-ETH01: 40 GPIO; I2C-устройств мало; UART — 3)
-constexpr uint8_t  RM_MAX_GPIO     = 40;   // GPIO 0..39
+// Бюджеты таблиц (WT32-ETH01: 40 GPIO; I2C-устройств мало; UART — 3).
+// CR-P4-01-A: только ESP32-P4 получает свой физический диапазон GPIO 0..54.
+// На существующих целях размер таблиц и граница валидации остаются прежними;
+// общий переход на SOC_GPIO_PIN_COUNT требует отдельной регрессии всех плат.
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+constexpr uint8_t  RM_MAX_GPIO     = 55;   // ESP32-P4: GPIO 0..54
+#else
+constexpr uint8_t  RM_MAX_GPIO     = 40;   // исторический предел: GPIO 0..39
+#endif
 constexpr uint8_t  RM_MAX_I2C      = 8;    // занятых адресов на шине
 constexpr uint8_t  RM_MAX_UART     = 3;    // UART0/1/2
 constexpr uint8_t  RM_MAX_NVS      = 8;    // namespace'ов Preferences

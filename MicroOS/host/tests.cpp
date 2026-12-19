@@ -2,7 +2,8 @@
 // tests.cpp — HOST-ТЕСТЫ ЧИСТОЙ ЛОГИКИ ЯДРА (D2)
 // ============================================================================
 // Запуск на хосте (без железа):
-//   g++ -std=c++17 -I shim tests.cpp ../core/ResourceManager.cpp -o tests
+//   g++ -std=c++17 -I shim tests.cpp ../src/core/ResourceManager.cpp \
+//       ../src/platform/BaseProfile.cpp -o tests
 //   ./tests
 //
 // Покрытие (только то, что НЕ требует FreeRTOS/GPIO/шины — честная граница):
@@ -10,6 +11,7 @@
 //   · BcdUtils.h        — BCD-конверсия DS3231 (круговая);
 //   · TimeInterval.h    — интервалы HH:MM, переход через полночь;
 //   · ResourceManager   — конфликты ресурсов, идемпотентность, диапазоны.
+//   · BoardDesc         — стабильность WT32/S3/C3 и аппаратные факты P4.
 // Микро-фреймворк: CHECK/CHECK_MSG + итог. Любой FAIL -> код возврата 1.
 // ============================================================================
 #include <cstdio>
@@ -18,7 +20,7 @@
 
 // Шим Arduino ПЕРЕД инклудами ядра (подменяет <Arduino.h> по -I shim)
 #include "../src/catalog/wiegand/WiegandFormats.h"
-#include "../projects/smart_lock/src/CardDbFormat.h"
+#include "../../projects/smart_lock/src/CardDbFormat.h"
 #include "../src/drivers/BcdUtils.h"
 #include "../src/services/TimeInterval.h"
 #include "../src/services/AudioQueue.h"
@@ -30,6 +32,7 @@
 #include "../src/services/JournalCore.h"
 #include "../src/core/ResourceManager.h"
 #include "../src/core/SntpCore.h"
+#include "../src/platform/BaseProfile.h"
 
 // ============================================================================
 // МИКРО-ФРЕЙМВОРК
@@ -241,9 +244,25 @@ static void testResourceManager() {
     CHECK(strcmp(rm.gpioOwner(14), "test.a") == 0);
     CHECK(!rm.isGpioFree(14));
     CHECK(rm.isGpioFree(15));
-    // Невалидный пин
+
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    // CR-P4-01-A: P4 допускает физические GPIO 0..54, включая RMII GPIO52.
+    static_assert(RM_MAX_GPIO == 55, "P4 GPIO budget must cover GPIO0..54");
+    CHECK(rm.claimGpio(40, "test.p4.gpio40"));
+    CHECK(rm.claimGpio(52, "test.p4.rmii_mdio"));
+    CHECK(rm.claimGpio(52, "test.p4.rmii_mdio"));  // идемпотентно
+    CHECK(rm.claimGpio(54, "test.p4.last"));
+    CHECK(!rm.isGpioFree(52));
+    CHECK(rm.gpioOwner(52) != nullptr);
+    CHECK(strcmp(rm.gpioOwner(52), "test.p4.rmii_mdio") == 0);
+    CHECK(!rm.claimGpio(55, "test.bad"));           // за физической границей
+    CHECK(rm.gpioOwner(55) == nullptr);
+#else
+    // Прежние цели: размер и поведение реестра не изменились.
+    static_assert(RM_MAX_GPIO == 40, "legacy GPIO budget changed unexpectedly");
     CHECK(!rm.claimGpio(40, "test.bad"));
-    // Счётчик конфликтов вырос ровно на зафиксированные случаи (14/b + 40)
+#endif
+    // Счётчик конфликтов вырос на конфликт GPIO14 + невалидный пин.
     CHECK(rm.conflictCount() >= 2);
 
     // I2C
@@ -266,6 +285,99 @@ static void testResourceManager() {
     size_t n = rm.report(report, sizeof(report));
     CHECK(n > 0);
     CHECK(strstr(report, "test.rtc") != nullptr);
+}
+
+// ============================================================================
+// BOARD DESC (CR-P4-01-B): стабильность старых описаний + факты P4
+// ============================================================================
+static void testBoardDesc() {
+    using namespace platform;
+    printf("== BoardDesc ==\n");
+
+    static_assert(static_cast<uint8_t>(BoardId::Wt32Eth01) == 0,
+                  "WT32 BoardId changed");
+    static_assert(static_cast<uint8_t>(BoardId::Esp32S3PoeEth) == 1,
+                  "S3 BoardId changed");
+    static_assert(static_cast<uint8_t>(BoardId::Esp32C3SuperMini) == 2,
+                  "C3 BoardId changed");
+    static_assert(static_cast<uint8_t>(BoardId::Esp32P4Wifi6DevKit) == 3,
+                  "unexpected P4 BoardId");
+    static_assert(static_cast<uint8_t>(EthKind::RmiiLan8720) == 0 &&
+                  static_cast<uint8_t>(EthKind::SpiW5500) == 1 &&
+                  static_cast<uint8_t>(EthKind::None) == 2,
+                  "existing EthKind values changed");
+
+    const BoardDesc& wt = boardDesc(BoardId::Wt32Eth01);
+    CHECK(wt.id == BoardId::Wt32Eth01);
+    CHECK(strcmp(wt.name, "WT32-ETH01") == 0);
+    CHECK(wt.i2cSda == 32 && wt.i2cScl == 33 && wt.rtcPresent);
+    CHECK(wt.ethKind == EthKind::RmiiLan8720 && wt.ethPowerPin == 16);
+    CHECK(wt.ethPhyAddr == 1 && wt.ethMdc == 23 && wt.ethMdio == 18);
+    CHECK(wt.ethClock == 0 && wt.ethClockExtIn);
+    CHECK(wt.ethTxEn == 22 && wt.ethTxd0 == 21 && wt.ethTxd1 == 19);
+    CHECK(wt.ethRxd0 == 25 && wt.ethRxd1 == 26 && wt.ethCrsDv == 27);
+    CHECK(wt.ethCs == -1 && wt.ethIrq == -1 && wt.ethRst == -1);
+    CHECK(wt.ethSck == -1 && wt.ethMiso == -1 && wt.ethMosi == -1);
+    CHECK(!wt.sdPresent && wt.sdKind == SdKind::None);
+
+    const BoardDesc& s3 = boardDesc(BoardId::Esp32S3PoeEth);
+    CHECK(s3.id == BoardId::Esp32S3PoeEth);
+    CHECK(strcmp(s3.name, "ESP32-S3-POE-ETH") == 0);
+    CHECK(s3.i2cSda == 16 && s3.i2cScl == 17 && !s3.rtcPresent);
+    CHECK(s3.ethKind == EthKind::SpiW5500 && s3.ethPowerPin == -1);
+    CHECK(s3.ethCs == 14 && s3.ethIrq == 10 && s3.ethRst == 9);
+    CHECK(s3.ethSck == 13 && s3.ethMiso == 12 && s3.ethMosi == 11);
+    CHECK(s3.ethSpiHost == 1);
+    CHECK(s3.sdPresent && s3.sdKind == SdKind::Spi);
+    CHECK(s3.sdCs == 4 && s3.sdSck == 7 && s3.sdMiso == 5 && s3.sdMosi == 6);
+    CHECK(s3.sdSpiHost == 1);
+
+    const BoardDesc& c3 = boardDesc(BoardId::Esp32C3SuperMini);
+    CHECK(c3.id == BoardId::Esp32C3SuperMini);
+    CHECK(strcmp(c3.name, "ESP32-C3-SuperMini") == 0);
+    CHECK(c3.i2cSda == 6 && c3.i2cScl == 7 && !c3.rtcPresent);
+    CHECK(c3.ethKind == EthKind::None && c3.ethPowerPin == -1);
+    CHECK(!c3.sdPresent && c3.sdKind == SdKind::None);
+
+    const BoardDesc& p4 = boardDesc(BoardId::Esp32P4Wifi6DevKit);
+    CHECK(p4.id == BoardId::Esp32P4Wifi6DevKit);
+    CHECK(strcmp(p4.name, "ESP32-P4-WIFI6-DEV-KIT") == 0);
+    CHECK(p4.i2cSda == 7 && p4.i2cScl == 8 && !p4.rtcPresent);
+    CHECK(p4.ethKind == EthKind::RmiiIp101 && p4.ethPowerPin == -1);
+    CHECK(p4.ethPhyAddr == -1);  // AUTO; фактический стендовый адрес = 1
+    CHECK(p4.ethMdc == 31 && p4.ethMdio == 52);
+    CHECK(p4.ethClock == 50 && p4.ethClockExtIn && p4.ethRst == 51);
+    CHECK(p4.ethTxEn == 49 && p4.ethTxd0 == 34 && p4.ethTxd1 == 35);
+    CHECK(p4.ethRxd0 == 29 && p4.ethRxd1 == 30 && p4.ethCrsDv == 28);
+    CHECK(p4.ethCs == -1 && p4.ethIrq == -1);
+    CHECK(p4.ethSck == -1 && p4.ethMiso == -1 && p4.ethMosi == -1);
+    CHECK(p4.sdPresent && p4.sdKind == SdKind::Sdio);
+    CHECK(p4.sdCs == -1 && p4.sdSck == -1 && p4.sdMiso == -1 && p4.sdMosi == -1);
+
+    // CR-P4-01-C: фактическая карта будущих Kernel claims. Все I2C/RMII
+    // GPIO существуют у P4 и не пересекаются между собой. SDIO сюда не входит
+    // до определения и аппаратной проверки его фактической распиновки.
+    const int p4Claims[] = {
+        p4.i2cSda, p4.i2cScl,
+        p4.ethMdc, p4.ethMdio, p4.ethRst, p4.ethClock,
+        p4.ethTxEn, p4.ethTxd0, p4.ethTxd1,
+        p4.ethRxd0, p4.ethRxd1, p4.ethCrsDv
+    };
+    constexpr size_t P4_CLAIM_COUNT = sizeof(p4Claims) / sizeof(p4Claims[0]);
+    static_assert(P4_CLAIM_COUNT == 12, "unexpected P4 claim map size");
+    for (size_t i = 0; i < P4_CLAIM_COUNT; ++i) {
+        CHECK(p4Claims[i] >= 0 && p4Claims[i] < 55);
+        for (size_t j = i + 1; j < P4_CLAIM_COUNT; ++j) {
+            CHECK(p4Claims[i] != p4Claims[j]);
+        }
+    }
+
+    // Исторический fallback неизвестного id и текущий выбор платы сохранены.
+    CHECK(boardDesc(static_cast<BoardId>(255)).id == BoardId::Wt32Eth01);
+    selectBoard(BoardId::Esp32P4Wifi6DevKit);
+    CHECK(board().id == BoardId::Esp32P4Wifi6DevKit);
+    selectBoard(BoardId::Wt32Eth01);
+    CHECK(board().id == BoardId::Wt32Eth01);
 }
 
 // ============================================================================
@@ -1308,6 +1420,7 @@ int main() {
     testBcd();
     testIntervals();
     testResourceManager();
+    testBoardDesc();
     testAudioQueue();
     testCardDb();
     testDataLog();

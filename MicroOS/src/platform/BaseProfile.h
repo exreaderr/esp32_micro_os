@@ -61,18 +61,28 @@ constexpr uint8_t  CONSOLE_UART   = 0;     // UART0: Serial-консоль/пр�
 // ============================================================================
 
 enum class BoardId : uint8_t {
-    Wt32Eth01       = 0,   // базовая (классический ESP32, RMII LAN8720)
-    Esp32S3PoeEth   = 1,   // Waveshare ESP32-S3-POE-ETH (S3R8, W5500, SD)
-    Esp32C3SuperMini = 2,  // ESP32-C3 SuperMini (RISC-V, без сети — узел шины)
+    Wt32Eth01          = 0,  // базовая (классический ESP32, RMII LAN8720)
+    Esp32S3PoeEth      = 1,  // Waveshare ESP32-S3-POE-ETH (S3R8, W5500, SD)
+    Esp32C3SuperMini   = 2,  // ESP32-C3 SuperMini (RISC-V, без сети — узел шины)
+    Esp32P4Wifi6DevKit = 3,  // ESP32-P4-WIFI6-DEV-KIT (RMII IP101, SDIO SD)
 };
 
 enum class EthKind : uint8_t {
-    RmiiLan8720 = 0,     // внутренний EMAC + внешний PHY (только классика)
+    RmiiLan8720 = 0,     // WT32: внутренний EMAC + внешний PHY LAN8720
     SpiW5500    = 1,     // внешний MAC/PHY по SPI (S3 своего EMAC не имеет)
     None        = 2,     // Ethernet НЕТ фактом железа (узел шины RS485):
                          // NetworkService принудительно в локальный режим
                          // (честный AUTONOMOUS без аварий), HTTP/MQTT не
                          // стартуют — конфигурация и данные идут по шине.
+    RmiiIp101   = 3,     // P4: внутренний EMAC + внешний PHY IP101
+};
+
+// Физический интерфейс SD. Добавление Sdio здесь только ОПИСЫВАЕТ железо:
+// реализация SDIO в SdService относится к отдельному change request.
+enum class SdKind : uint8_t {
+    None = 0,
+    Spi  = 1,
+    Sdio = 2,
 };
 
 /// Описание платы: всё, что ядру нужно знать о железе до старта профиля.
@@ -91,15 +101,27 @@ struct BoardDesc {
 
     // Ethernet
     EthKind ethKind;
-    int8_t  ethPowerPin;     // RMII: питание PHY (-1 у W5500)
+    int8_t  ethPowerPin;     // RMII: питание PHY (-1, если отдельного power нет)
+
+    // RMII: адрес -1 = автоопределение; clockExtIn=true = внешние 50 МГц.
+    // Значения -1 означают отсутствие соответствующего сигнала у платы.
+    // Пины фиксированы аппаратно: описаны для валидации/резервирования,
+    // но не являются произвольно переназначаемой конфигурацией профиля.
+    int8_t  ethPhyAddr;
+    int8_t  ethMdc, ethMdio, ethClock;
+    bool    ethClockExtIn;
+    int8_t  ethTxEn, ethTxd0, ethTxd1;
+    int8_t  ethRxd0, ethRxd1, ethCrsDv;
+
     int8_t  ethCs;           // SPI: CS  (-1 у RMII)
-    int8_t  ethIrq;          // SPI: INT
-    int8_t  ethRst;          // SPI: RST
+    int8_t  ethIrq;          // SPI: INT (-1 у RMII)
+    int8_t  ethRst;          // SPI/RMII: аппаратный reset PHY (-1, если нет)
     int8_t  ethSck, ethMiso, ethMosi;
     uint8_t ethSpiHost;      // spi_host_device_t (SPI2_HOST=1)
 
-    // microSD-слот (нет на WT32-ETH01)
+    // microSD/TF-слот. SPI-пины и host заполняются только для SdKind::Spi.
     bool    sdPresent;
+    SdKind  sdKind;
     int8_t  sdCs, sdSck, sdMiso, sdMosi;
     uint8_t sdSpiHost;       // нумерация Arduino-SPIClass! (не IDF: на S3 SPI3 = 1)
 };
@@ -149,6 +171,20 @@ void selectBoard(BoardId id);
 // + 2 при гарантированном высоком уровне на boot. UART1 (матрица GPIO) —
 // кандидат под RS485 full-duplex (TX/RX/DE), выбор пинов — за профилем.
 // PCNT у C3 НЕТ — драйверы, опирающиеся на PCNT, на этой плате не живут.
+// ============================================================================
+// ПЛАТА ESP32-P4-WIFI6-DEV-KIT (BoardId::Esp32P4Wifi6DevKit)
+// ============================================================================
+// Диагностический стенд F32-MOD: ESP32-P4 rev3.1, Flash 32 МиБ, PSRAM 32 МиБ.
+// Flash-модификация НЕ создаёт отдельный BoardId: идентификатор принадлежит
+// базовой плате, а не объёму памяти конкретного экземпляра.
+// Ethernet: IP101, адрес AUTO (на стенде определён 1), MDC=31, MDIO=52,
+// RESET=51, внешний RMII clock=50, TX_EN=49, TXD0=34, TXD1=35,
+// RXD0=29, RXD1=30, CRS_DV=28. Значения подтверждены DIAG_005–007.
+// Системная I2C: SDA=7, SCL=8 (вендорский default; аппаратный тест впереди).
+// DS3231 фактом на плате нет; встроенный RTC чипа DS3231 не заменяет.
+// TF-слот физически SDIO: SPI-поля SD намеренно -1. Поддержка SDIO и выбор
+// рабочих пинов/режима — отдельный этап, в CR-P4-01-B не реализуется.
+// Safe Mode, SDIO, LittleFS, системный MQTT и OTA этим описанием НЕ приняты.
 // ============================================================================
 
 } // namespace platform

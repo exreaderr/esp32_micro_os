@@ -173,6 +173,20 @@ void Kernel::boot(IDeviceProfile* profile) {
         rm.claimGpio((uint8_t)bd.ethSck,  "platform.eth_sck");
         rm.claimGpio((uint8_t)bd.ethMiso, "platform.eth_miso");
         rm.claimGpio((uint8_t)bd.ethMosi, "platform.eth_mosi");
+    } else if (bd.ethKind == platform::EthKind::RmiiIp101) {
+        // CR-P4-01-C: P4 RMII GPIO50/51/52 требуют расширенного реестра A.
+        // Ветка адресована только RmiiIp101: исторические claims WT32/S3/C3
+        // не расширяются и не меняют порядок регистрации своих ресурсов.
+        rm.claimGpio((uint8_t)bd.ethMdc,   "platform.eth_mdc");
+        rm.claimGpio((uint8_t)bd.ethMdio,  "platform.eth_mdio");
+        rm.claimGpio((uint8_t)bd.ethRst,   "platform.eth_phy_reset");
+        rm.claimGpio((uint8_t)bd.ethClock, "platform.eth_rmii_clk");
+        rm.claimGpio((uint8_t)bd.ethTxEn,  "platform.eth_tx_en");
+        rm.claimGpio((uint8_t)bd.ethTxd0,  "platform.eth_txd0");
+        rm.claimGpio((uint8_t)bd.ethTxd1,  "platform.eth_txd1");
+        rm.claimGpio((uint8_t)bd.ethRxd0,  "platform.eth_rxd0");
+        rm.claimGpio((uint8_t)bd.ethRxd1,  "platform.eth_rxd1");
+        rm.claimGpio((uint8_t)bd.ethCrsDv, "platform.eth_crs_dv");
     }
     rm.claimGpio(bd.i2cSda, "platform.i2c_sda");
     rm.claimGpio(bd.i2cScl, "platform.i2c_scl");
@@ -180,11 +194,18 @@ void Kernel::boot(IDeviceProfile* profile) {
     // DS3231 нет — нечего резервировать).
     if (bd.rtcPresent) rm.claimI2cAddress(0x68, "platform.ds3231");
     rm.claimUart(0, "platform.console");          // UART0 — Serial-консоль
-    if (bd.sdPresent) {          // слот microSD — отдельная SPI-шина платы
+    if (bd.sdPresent && bd.sdKind == platform::SdKind::Spi) {
+        // Только SPI-SD: слот microSD — отдельная SPI-шина платы.
+        // Порядок и набор claims существующего S3-POE-ETH не изменились.
         rm.claimGpio((uint8_t)bd.sdCs,   "platform.sd_cs");
         rm.claimGpio((uint8_t)bd.sdSck,  "platform.sd_sck");
         rm.claimGpio((uint8_t)bd.sdMiso, "platform.sd_miso");
         rm.claimGpio((uint8_t)bd.sdMosi, "platform.sd_mosi");
+    } else if (bd.sdPresent && bd.sdKind == platform::SdKind::Sdio) {
+        // CR-P4-01-C: SDIO-контакты пока не описаны и не подтверждены.
+        // Не превращаем -1 в GPIO255 и не объявляем SPI-владельцев. Поддержка
+        // SDIO и резервирование его фактических пинов — отдельный этап.
+        Serial.printf("[KERNEL] SDIO slot present: GPIO claims deferred to SDIO CR\n");
     }
 
     // Шаг 4: валидация манифеста периферии профиля через реестр (A2).
